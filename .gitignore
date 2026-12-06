@@ -11,6 +11,7 @@ dist/
 .pytest_cache/
 .ruff_cache/
 .coverage
+coverage.xml
 htmlcov/
 
 # ---- Môi trường ảo ----
@@ -21,6 +22,7 @@ env/
 # ---- Colab / Jupyter ----
 .ipynb_checkpoints/
 *.ipynb_checkpoints/
+*-checkpoint.ipynb
 
 # ---- Secrets / tokens (HF, Colab) ----
 .env
@@ -40,25 +42,16 @@ logs/
 *.ckpt
 *.npy
 *.npz
+*.patch
+*.zip
 
 # ---- Dataset lớn (DICOM mô phỏng / Drive) ----
-# Bỏ comment dòng dưới nếu muốn loại luôn dataset khỏi git
 dataset/
 
 # ---- 3DINO vendor (clone repo AICONSlab/3DINO, chứa package dinov2) ----
 vendor/
 3dino_vit_weights.pth
 
-# ---- HuggingFace cache cục bộ (tùy chọn) ----
-# ~/.cache/huggingface mặc định nằm ngoài repo nên thường không cần
-
 # ---- OS ----
 .DS_Store
 Thumbs.db
-
-# ---- Công cụ dev ----
-.ruff_cache/
-.pytest_cache/
-.coverage
-htmlcov/
-*-checkpoint.ipynb
