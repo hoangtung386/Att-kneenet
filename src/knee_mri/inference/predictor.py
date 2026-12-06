@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -49,8 +49,10 @@ class Predictor:
         """Dựng predictor từ checkpoint đã lưu."""
         device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         path = checkpoint or (cfg.paths.checkpoints / BEST_NAME)
-        student = build_student(cfg)
-        classifier = build_classifier(cfg)
+        # Tắt tải pretrained weights khi đã nạp từ checkpoint (an toàn offline trên Kaggle).
+        infer_cfg = replace(cfg, model=replace(cfg.model, pretrained=False))
+        student = build_student(infer_cfg)
+        classifier = build_classifier(infer_cfg)
         load_for_inference(path, {"student": student, "classifier": classifier}, device=device)
         logger.info("Predictor sẵn sàng trên %s từ %s", device, path.name)
         return cls(cfg=cfg, student=student, classifier=classifier, device=device)
