@@ -1,4 +1,4 @@
-"""Metric đánh giá — AUC macro, đúng thứ được cuộc thi chấm."""
+"""Metric đánh giá — AUC macro, bỏ qua nhãn không xác định (-1) khi chấm nhãn yếu."""
 
 from __future__ import annotations
 
@@ -24,15 +24,20 @@ class AucReport:
         )
 
 
-def roc_auc(y_true: np.ndarray, y_score: np.ndarray) -> float:
-    """AUC nhị phân cho một nhãn, tính bằng thống kê Mann–Whitney U.
-
-    Tự cài đặt thay vì phụ thuộc scikit-learn để metric luôn chạy được kể cả
-    trong môi trường tối giản. Xử lý điểm số bằng nhau bằng trung bình hạng,
-    giống hệt ``sklearn.metrics.roc_auc_score``.
-    """
+def roc_auc(
+    y_true: np.ndarray,
+    y_score: np.ndarray,
+    *,
+    ignore_index: float | None = -1.0,
+) -> float:
+    """AUC nhị phân cho một nhãn (Mann–Whitney U), tự động lọc mẫu ``ignore_index``."""
     y_true = np.asarray(y_true).ravel()
     y_score = np.asarray(y_score, dtype=np.float64).ravel()
+    if ignore_index is not None:
+        valid = y_true != ignore_index
+        y_true = y_true[valid]
+        y_score = y_score[valid]
+
     positives = y_true > 0.5
     n_pos = int(positives.sum())
     n_neg = int(y_true.size - n_pos)
@@ -60,13 +65,9 @@ def macro_auc(
     y_score: np.ndarray,
     *,
     labels: Sequence[str] = LABELS,
+    ignore_index: float | None = -1.0,
 ) -> AucReport:
-    """AUC trung bình trên các nhãn đánh giá được.
-
-    Nhãn chỉ có một lớp trong tập đánh giá thì AUC không xác định — nhãn đó được
-    ghi vào ``skipped`` thay vì bị gán 0.5 một cách tùy tiện, để báo cáo phản ánh
-    đúng những gì thực sự đo được.
-    """
+    """AUC trung bình trên các nhãn đánh giá được."""
     y_true = np.asarray(y_true)
     y_score = np.asarray(y_score, dtype=np.float64)
     if y_true.shape != y_score.shape:
@@ -75,7 +76,7 @@ def macro_auc(
     per_label: dict[str, float] = {}
     skipped: list[str] = []
     for index, label in enumerate(labels):
-        value = roc_auc(y_true[:, index], y_score[:, index])
+        value = roc_auc(y_true[:, index], y_score[:, index], ignore_index=ignore_index)
         if np.isnan(value):
             skipped.append(label)
         else:

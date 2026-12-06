@@ -307,3 +307,112 @@ class TestArchitectureUpgrades:
 
         cfg_gemma = _tiny_cfg(tmp_path, vlm={"guidance_backend": "gemma"})
         assert isinstance(build_guidance_encoder(cfg_gemma, device="cpu"), GemmaGuidanceEncoder)
+
+
+class TestAdvancedUpgradesABC:
+    """Kiểm thử 3 nâng cấp chuyên sâu Hướng A (U-Ignore), Hướng B (BiGRU), Hướng C (Dual-Stream)."""
+
+    def test_direction_a_tri_state_parsing_and_u_ignore_loss(self) -> None:
+        from knee_mri.labeling.llm_based import extract_json_labels
+        from knee_mri.training.losses import asymmetric_loss, bce_loss
+        from knee_mri.training.metrics import macro_auc
+
+        raw = json.dumps(
+            {
+                LABELS[0]: "present",
+                LABELS[1]: "absent",
+                LABELS[2]: "not_mentioned",
+            }
+        )
+        parsed = extract_json_labels(raw, allow_uncertain=True)
+        assert parsed[LABELS[0]] == 1
+        assert parsed[LABELS[1]] == 0
+        assert parsed[LABELS[2]] == -1
+        # Nhãn không có trong JSON phải mặc định -1 (không coi là âm giả)
+        assert parsed[LABELS[3]] == -1
+
+        logits = torch.randn(2, 4, requires_grad=True)
+        targets = torch.tensor([[1.0, 0.0, -1.0, -1.0], [0.0, -1.0, -1.0, 1.0]])
+        loss_bce = bce_loss(logits, targets, uncertain_weight=0.0)
+        assert loss_bce.requires_grad and torch.isfinite(loss_bce)
+        loss_bce.backward()
+        assert logits.grad is not None
+        # Nhãn -1 không tạo gradient khi uncertain_weight == 0.0
+        assert float(logits.grad[0, 2]) == 0.0
+        assert float(logits.grad[0, 3]) == 0.0
+        assert float(logits.grad[0, 0]) != 0.0
+
+        # Trường hợp suy biến: toàn bộ batch là -1 vẫn phải giữ đồ thị gradient
+        logits_all_u = torch.randn(2, 4, requires_grad=True)
+        loss_zero = bce_loss(logits_all_u, torch.full((2, 4), -1.0), uncertain_weight=0.0)
+        assert loss_zero.requires_grad and float(loss_zero.detach()) == 0.0
+
+        # ASL cũng hỗ trợ U-Ignore
+        logits_asl = torch.randn(2, 4, requires_grad=True)
+        loss_asl = asymmetric_loss(logits_asl, targets, uncertain_weight=0.1)
+        assert loss_asl.requires_grad and torch.isfinite(loss_asl)
+
+        # macro_auc bỏ qua -1 khi tính AUC
+        y_true = np.array([[1.0, -1.0], [0.0, 1.0], [-1.0, 0.0]])
+        y_score = np.array([[0.9, 0.5], [0.1, 0.8], [0.5, 0.2]])
+        report = macro_auc(y_true, y_score, labels=["L0", "L1"])
+        assert report.macro == pytest.approx(1.0)
+
+    def test_direction_b_backbone_25d_bigru_continuity(self, tmp_path: Path) -> None:
+        cfg = _tiny_cfg(
+            tmp_path,
+            model={
+                "backbone": "backbone_25d",
+                "timm_name": "resnet18",
+                "pretrained": False,
+                "slice_seq_layers": 2,
+            },
+        )
+        student = build_student(cfg)
+        assert isinstance(student, Backbone25DStudent)
+        assert student.slice_seq is not None
+
+        volume = torch.randn(2, 1, *cfg.data.target_shape)
+        meta = torch.randn(2, cfg.model.metadata_dim)
+        feat, attns = student(volume, meta, return_attn=True)
+        assert feat.shape == (2, cfg.model.student_dim)
+        assert attns[0].shape == (2, cfg.data.max_slices)
+        feat.sum().backward()
+        assert any(p.grad is not None for p in student.slice_seq.parameters())
+
+    def test_direction_c_dual_stream_lora_end_to_end(self, tmp_path: Path) -> None:
+        from knee_mri.models.student import DualStreamStudent, LoRALinear
+
+        cfg = _tiny_cfg(
+            tmp_path,
+            model={
+                "backbone": "dual_stream",
+                "timm_name": "resnet18",
+                "pretrained": False,
+                "slice_seq_layers": 1,
+                "lora_rank": 4,
+                "lora_alpha": 8.0,
+                "lora_last_blocks": 1,
+                "dino_fallback_vit3d": True,
+            },
+        )
+        student = build_student(cfg)
+        assert isinstance(student, DualStreamStudent)
+
+        # Kiểm tra LoRA đã được tiêm và trọng số gốc đã bị đóng băng
+        lora_modules = [m for m in student.stream_3d.modules() if isinstance(m, LoRALinear)]
+        assert len(lora_modules) > 0
+        for lora in lora_modules:
+            assert not lora.base.weight.requires_grad
+            assert lora.lora_a.requires_grad
+            assert lora.lora_b.requires_grad
+
+        volume = torch.randn(2, 1, *cfg.data.target_shape)
+        meta = torch.randn(2, cfg.model.metadata_dim)
+        feat, attns = student(volume, meta, return_attn=True)
+        assert feat.shape == (2, cfg.model.student_dim)
+        assert len(attns) == 1
+        assert attns[0].shape == (2, cfg.data.max_slices)
+
+        feat.sum().backward()
+        assert any(m.lora_b.grad is not None for m in lora_modules)

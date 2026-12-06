@@ -1,10 +1,4 @@
-"""Student 2.5D dùng backbone pretrain (``timm``) + Attention Pooling dọc trục lát cắt.
-
-Thay vì huấn luyện một ViT-3D 35M tham số từ đầu trên ~4.300 study, kiến trúc này
-nhóm 3 lát cắt kề nhau ``(d-1, d, d+1)`` thành 3 kênh RGB đưa vào encoder 2D đã
-pretrain (ConvNeXt / Swin / EVA / ResNet), rồi gom dọc trục lát bằng Attention
-Pooling kèm positional embedding theo độ sâu và điều kiện metadata sớm.
-"""
+"""Student 2.5D dùng backbone pretrain (``timm``) + BiGRU dọc trục lát + Attention Pooling."""
 
 from __future__ import annotations
 
@@ -19,7 +13,15 @@ from knee_mri.config.schema import Config
 
 
 class Backbone25DStudent(nn.Module):
-    """Encoder 2.5D pretrain nhận volume ``(B, 1, D, H, W)`` → ``(B, student_dim)``."""
+    """Encoder 2.5D pretrain nhận volume ``(B, 1, D, H, W)`` → ``(B, student_dim)``.
+
+    Kiến trúc theo trục lát cắt:
+    1. Nhóm 3 lát kề ``(d-1, d, d+1)`` → 3 kênh RGB qua encoder 2D pretrain (``timm``).
+    2. Cộng ``depth_pos`` và (tùy chọn) ``early_metadata``.
+    3. Chạy BiGRU 1–2 tầng (``model.slice_seq_layers > 0``) kèm kết nối dư để học
+       tính liên tục 3D giữa các lát kề nhau (đặc biệt quan trọng cho ACL/sụn chêm).
+    4. Gom dọc trục D bằng Attention Pooling.
+    """
 
     def __init__(self, cfg: Config) -> None:
         super().__init__()
@@ -27,6 +29,7 @@ class Backbone25DStudent(nn.Module):
         self.dim = cfg.model.student_dim
         self.timm_name = cfg.model.timm_name
         self.early_metadata = bool(cfg.model.early_metadata and cfg.model.use_metadata)
+        self.seq_layers = cfg.model.slice_seq_layers
         self.grid = (self.volume_shape[0], 1, 1)
 
         self.encoder = timm.create_model(
@@ -43,6 +46,22 @@ class Backbone25DStudent(nn.Module):
         self.meta_embed = (
             nn.Linear(cfg.model.metadata_dim, self.dim) if self.early_metadata else None
         )
+
+        self.slice_seq: nn.GRU | None = None
+        self.seq_norm: nn.LayerNorm | None = None
+        if self.seq_layers > 0:
+            if self.dim % 2 != 0:
+                raise ValueError(f"student_dim={self.dim} phải chẵn để dùng BiGRU.")
+            self.slice_seq = nn.GRU(
+                input_size=self.dim,
+                hidden_size=self.dim // 2,
+                num_layers=self.seq_layers,
+                batch_first=True,
+                bidirectional=True,
+                dropout=cfg.model.student_dropout if self.seq_layers > 1 else 0.0,
+            )
+            self.seq_norm = nn.LayerNorm(self.dim)
+
         self.slice_attn = nn.Sequential(
             nn.LayerNorm(self.dim),
             nn.Linear(self.dim, 128),
@@ -82,6 +101,10 @@ class Backbone25DStudent(nn.Module):
         if self.meta_embed is not None and metadata is not None:
             slice_feats = slice_feats + self.meta_embed(metadata).unsqueeze(1)
 
+        if self.slice_seq is not None and self.seq_norm is not None:
+            seq_out, _ = self.slice_seq(slice_feats)
+            slice_feats = self.seq_norm(slice_feats + seq_out)
+
         weights = torch.softmax(self.slice_attn(slice_feats), dim=1)  # (B, D, 1)
         pooled = (slice_feats * weights).sum(dim=1)
         attentions = [weights.squeeze(-1)] if return_attn else []
@@ -90,7 +113,7 @@ class Backbone25DStudent(nn.Module):
     def extra_repr(self) -> str:
         return (
             f"timm_name={self.timm_name!r}, volume_shape={self.volume_shape}, "
-            f"dim={self.dim}, early_metadata={self.early_metadata}"
+            f"dim={self.dim}, seq_layers={self.seq_layers}, early_metadata={self.early_metadata}"
         )
 
 

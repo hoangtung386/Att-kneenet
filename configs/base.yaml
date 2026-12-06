@@ -16,9 +16,14 @@ data:
   prefer_fatsupp: 1
 
 model:
-  backbone: backbone_25d               # backbone_25d (pretrain timm) | vit3d (từ đầu)
-  timm_name: convnext_small.fb_in22k   # encoder 2.5D khi backbone=backbone_25d
+  backbone: backbone_25d               # backbone_25d | dual_stream (2.5D + 3DINO LoRA) | vit3d
+  timm_name: convnext_small.fb_in22k   # encoder 2.5D khi backbone=backbone_25d / dual_stream
   pretrained: true                     # tắt trong env.test.yaml / env.local.yaml để chạy offline
+  slice_seq_layers: 1                  # số tầng BiGRU dọc trục lát cắt (0 = tắt)
+  lora_rank: 8                         # hạng LoRA cho nhánh 3DINO trong dual_stream
+  lora_alpha: 16.0                     # hệ số scale LoRA
+  lora_last_blocks: 4                  # số block cuối của 3DINO được tiêm LoRA
+  dino_fallback_vit3d: false           # true chỉ dùng cho unit test offline của dual_stream
   patch_size: [4, 16, 16]              # (D, H, W) cho nhánh vit3d
   student_dim: 768
   student_depth: 6
@@ -46,6 +51,7 @@ train:
   log_every: 20
   cls_loss: bce                        # bce | asl — nhãn dương 8–39% nên BCE là mặc định hợp lý
   select_metric: val_gold_auc          # val_gold_auc | val_weak_auc (khi dùng extra_val_ratio > 0)
+  uncertain_weight: 0.0                # trọng số cho nhãn -1 (0.0 = CheXpert U-Ignore thuần)
   loss:
     kd: 1.0                            # KD đặc trưng ảnh từ 3DINO-ViT
     cls: 1.0                           # phân loại 12 nhãn yếu
@@ -61,6 +67,7 @@ vlm:
   model_id: google/gemma-3-12b-it
   guidance_backend: text_encoder       # text_encoder (gọn, cosine sạch) | gemma
   text_encoder_id: BAAI/bge-m3
+  tri_state_labels: true               # true: nhãn 3 trạng thái {1, 0, -1} (CheXpert U-Ignore)
   dtype: bfloat16
   guidance_max_slices: 4
   guidance_use_images: false           # false: chỉ report (ảnh chiếm ~1000 token và pha loãng guidance)

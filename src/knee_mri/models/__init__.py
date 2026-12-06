@@ -12,7 +12,15 @@ from knee_mri.models.heads import (
 )
 from knee_mri.models.report_generator import GemmaReportGenerator, rule_based_report
 from knee_mri.models.sam_masker import SamMaskGenerator
-from knee_mri.models.student import Backbone25DStudent, StudentModel, ViT3DStudent, build_student
+from knee_mri.models.student import (
+    Backbone25DStudent,
+    DualStreamStudent,
+    LoRALinear,
+    StudentModel,
+    ViT3DStudent,
+    build_student,
+    inject_lora,
+)
 from knee_mri.models.teachers import (
     Dino3DTeacher,
     GemmaGuidanceEncoder,
@@ -27,6 +35,8 @@ __all__ = [
     "ClassifierModule",
     "ContrastiveProjector",
     "Dino3DTeacher",
+    "DualStreamStudent",
+    "LoRALinear",
     "GemmaGuidanceEncoder",
     "GemmaReportGenerator",
     "GuidanceEncoder",
@@ -40,6 +50,7 @@ __all__ = [
     "build_classifier",
     "build_guidance_encoder",
     "build_student",
+    "inject_lora",
     "make_metadata_vector",
     "rule_based_report",
 ]

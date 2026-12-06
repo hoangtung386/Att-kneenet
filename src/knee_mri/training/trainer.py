@@ -193,7 +193,7 @@ def _make_bank(cfg: Config, device: str) -> GuidanceBank | None:
 
 
 def classification_loss(logits: Tensor, targets: Tensor, cfg: Config) -> Tensor:
-    """Loss phân loại theo ``train.cls_loss`` (``bce`` hoặc ``asl``)."""
+    """Loss phân loại theo ``train.cls_loss`` (``bce`` hoặc ``asl``), hỗ trợ U-Ignore."""
     if cfg.train.cls_loss == "asl":
         return asymmetric_loss(
             logits,
@@ -201,8 +201,9 @@ def classification_loss(logits: Tensor, targets: Tensor, cfg: Config) -> Tensor:
             gamma_neg=cfg.train.asl.gamma_neg,
             gamma_pos=cfg.train.asl.gamma_pos,
             clip=cfg.train.asl.clip,
+            uncertain_weight=cfg.train.uncertain_weight,
         )
-    return bce_loss(logits, targets)
+    return bce_loss(logits, targets, uncertain_weight=cfg.train.uncertain_weight)
 
 
 def compute_losses(

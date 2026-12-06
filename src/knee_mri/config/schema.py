@@ -1,13 +1,4 @@
-"""Schema cấu hình dạng dataclass bất biến.
-
-Toàn bộ cấu hình được nạp một lần thành object :class:`Config` rồi **truyền
-tường minh** xuống các hàm. Đây là điểm mấu chốt sửa lỗi P0-9 của bản cũ: khi
-config là hằng số module-level, ``from module import CONSTANT`` sao chép giá trị
-lúc import và mọi ghi đè sau đó (ví dụ trong notebook Colab) bị nuốt im lặng.
-
-Các dataclass đều ``frozen=True`` nên không thể sửa nhầm sau khi tạo; muốn đổi
-giá trị phải dùng :func:`dataclasses.replace` một cách có chủ đích.
-"""
+"""Schema cấu hình dạng dataclass bất biến."""
 
 from __future__ import annotations
 
@@ -32,7 +23,6 @@ class Paths:
     artifacts_root: Path
     dino_code_dir: Path
 
-    # ---- dataset ----
     @property
     def train_csv(self) -> Path:
         return self.data_root / TRAIN_CSV
@@ -49,7 +39,6 @@ class Paths:
     def test_series_csv(self) -> Path:
         return self.data_root / TEST_SERIES_CSV
 
-    # ---- artifacts ----
     @property
     def volumes(self) -> Path:
         return self.artifacts_root / "volumes"
@@ -91,10 +80,7 @@ class Paths:
         return self.artifacts_root / "predictions"
 
     def series_dir(self, study_uid: str, series_uid: str) -> Path | None:
-        """Tìm thư mục chứa DICOM của một series, thử cả train lẫn test.
-
-        Trả về ``None`` nếu không tồn tại ở cả hai nơi.
-        """
+        """Tìm thư mục chứa DICOM của một series, thử cả train lẫn test."""
         for sub in (TRAIN_SERIES_DIR, TEST_SERIES_DIR):
             candidate = self.data_root / sub / study_uid / series_uid
             if candidate.is_dir():
@@ -102,11 +88,7 @@ class Paths:
         return None
 
     def ensure(self) -> None:
-        """Tạo các thư mục artifacts.
-
-        Gọi **tường minh** từ entrypoint, không phải như side effect lúc import
-        (lỗi P3-2 của bản cũ khiến mọi lần chạy test đều tạo thư mục rác).
-        """
+        """Tạo các thư mục artifacts."""
         for directory in (
             self.masks,
             self.volumes,
@@ -139,12 +121,7 @@ class DataCfg:
 
     @property
     def target_shape(self) -> tuple[int, int, int]:
-        """Shape ``(D, H, W)`` mà **mọi** volume phải có sau khi dựng.
-
-        Đây là bất biến quan trọng nhất của pipeline: nó cố định số patch của
-        ViT-3D, cho phép collate đơn giản bằng ``np.stack`` và loại bỏ hoàn toàn
-        lớp lỗi P0-5/P0-6 của bản cũ.
-        """
+        """Shape ``(D, H, W)`` cố định của mọi volume sau khi dựng."""
         return (self.max_slices, *self.volume_size)
 
 
@@ -169,6 +146,11 @@ class ModelCfg:
     pretrained: bool = True
     study_pooling: str = "attention_mil"
     early_metadata: bool = True
+    slice_seq_layers: int = 1
+    lora_rank: int = 8
+    lora_alpha: float = 16.0
+    lora_last_blocks: int = 4
+    dino_fallback_vit3d: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -187,12 +169,7 @@ class LossWeights:
 
 @dataclass(frozen=True, slots=True)
 class TrainCfg:
-    """Tham số vòng huấn luyện.
-
-    ``cls_loss`` chọn hàm loss phân loại: ``"bce"`` hoặc ``"asl"``.
-    ``select_metric`` chọn tiêu chí lưu checkpoint tốt nhất: ``"val_gold_auc"``
-    hoặc ``"val_weak_auc"``.
-    """
+    """Tham số vòng huấn luyện."""
 
     batch_size: int
     epochs: int
@@ -209,6 +186,7 @@ class TrainCfg:
     asl: AslCfg
     memory_bank_size: int
     select_metric: str = "val_gold_auc"
+    uncertain_weight: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -223,6 +201,7 @@ class VlmCfg:
     max_new_tokens: int
     guidance_backend: str = "text_encoder"
     text_encoder_id: str = "BAAI/bge-m3"
+    tri_state_labels: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -232,7 +211,7 @@ class SamCfg:
 
 @dataclass(frozen=True, slots=True)
 class DinoCfg:
-    """3DINO-ViT — teacher ảnh, license CC BY-NC-ND (không sửa code vendor)."""
+    """3DINO-ViT — teacher / nhánh 3D, license CC BY-NC-ND (không sửa code vendor)."""
 
     repo_url: str
     config_name: str
@@ -240,7 +219,6 @@ class DinoCfg:
     input_size: int
 
     def weights_path(self, artifacts_root: Path) -> Path:
-        """Đường dẫn file weights, dựng từ ``weight_file`` trong cấu hình."""
         return artifacts_root / self.weight_file
 
 

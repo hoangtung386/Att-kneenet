@@ -1,11 +1,4 @@
-"""Gán nhãn yếu bằng VLM (Gemma) — chính xác hơn luật từ khóa nhưng tốn GPU.
-
-Quan trọng: lớp này **chỉ** được dùng ở bước precompute offline
-(``scripts/precompute_weak_labels.py``), không bao giờ trong ``Dataset.__getitem__``.
-Bản cũ khởi tạo một ``GemmaReportParser`` mới cho *mỗi sample* của DataLoader
-(lỗi P1-3) — với ``num_workers > 0`` thì mỗi worker nạp một bản Gemma vào VRAM và
-OOM ngay lập tức.
-"""
+"""Gán nhãn yếu bằng VLM (Gemma), hỗ trợ cả nhị phân ``{0, 1}`` lẫn 3 trạng thái CheXpert."""
 
 from __future__ import annotations
 
@@ -28,21 +21,48 @@ _PROMPT_TEMPLATE = (
     "Report:\n{report}\n\nJSON:"
 )
 
+_TRI_STATE_PROMPT_TEMPLATE = (
+    "You are a musculoskeletal radiologist. Read the knee MRI report below "
+    "(it may be in English, Spanish, Dutch, German, French, or another language) "
+    "and output ONLY a JSON object with exactly these {n} keys. "
+    "For each key, set the value to:\n"
+    '- "present" (1) if the finding is explicitly present/positive,\n'
+    '- "absent" (0) if the finding is explicitly stated as normal/intact/absent,\n'
+    '- "not_mentioned" (-1) if the report does NOT mention this structure or is uncertain.\n'
+    "Keys: {keys}\n\n"
+    "Report:\n{report}\n\nJSON:"
+)
 
-def extract_json_labels(text: str, *, labels: Sequence[str] = LABELS) -> dict[str, int]:
-    """Trích dict nhãn 0/1 từ đầu ra tự do của LLM.
+_POSITIVE_TOKENS = {"true", "yes", "1", "present", "positive"}
+_NEGATIVE_TOKENS = {"false", "no", "0", "absent", "negative", "normal", "intact"}
+_UNCERTAIN_TOKENS = {"-1", "uncertain", "not_mentioned", "not mentioned", "unknown", "na", "none"}
 
-    Quét **mọi** khối ``{...}`` cân bằng ngoặc thay vì dùng regex không tham lam
-    ``\\{.*?\\}`` như bản cũ — biểu thức đó cắt ngang JSON có ngoặc lồng nhau và
-    thường trả về mảnh vỡ không parse được.
+
+def extract_json_labels(
+    text: str,
+    *,
+    labels: Sequence[str] = LABELS,
+    allow_uncertain: bool = False,
+) -> dict[str, int]:
+    """Trích dict nhãn từ đầu ra tự do của LLM.
+
+    * ``allow_uncertain=False``: trả về ``{0, 1}`` (tương thích ngược).
+    * ``allow_uncertain=True``: trả về ``{1, 0, -1}`` theo chuẩn CheXpert
+      (``1`` = dương, ``0`` = phủ định rõ ràng, ``-1`` = không nhắc / không chắc).
     """
-    fallback = dict.fromkeys(labels, 0)
+    default_value = -1 if allow_uncertain else 0
+    fallback = dict.fromkeys(labels, default_value)
     for candidate in _balanced_json_blocks(text):
         try:
             parsed = json.loads(candidate)
         except json.JSONDecodeError:
             continue
         if isinstance(parsed, dict):
+            if allow_uncertain:
+                return {
+                    name: _coerce_tri_state(parsed[name]) if name in parsed else -1
+                    for name in labels
+                }
             return {name: _coerce_bool(parsed.get(name)) for name in labels}
     logger.debug("Không tìm thấy JSON hợp lệ trong đầu ra LLM (%d ký tự).", len(text))
     return fallback
@@ -63,26 +83,44 @@ def _balanced_json_blocks(text: str) -> list[str]:
 
 
 def _coerce_bool(value: Any) -> int:
-    """Đổi giá trị JSON tùy ý thành 0/1, chấp nhận cả ``"true"``/``1``/``"yes"``."""
+    """Đổi giá trị JSON tùy ý thành 0/1."""
     if isinstance(value, bool):
         return int(value)
     if isinstance(value, (int, float)):
-        return int(bool(value))
+        return int(value > 0)
     if isinstance(value, str):
-        return int(value.strip().lower() in {"true", "yes", "1", "present", "positive"})
+        return int(value.strip().lower() in _POSITIVE_TOKENS)
     return 0
 
 
-class GemmaReportParser:
-    """Parse radiology report thành vector nhãn 12 chiều bằng Gemma.
+def _coerce_tri_state(value: Any) -> int:
+    """Đổi giá trị JSON thành ``1`` (present), ``0`` (absent) hoặc ``-1`` (not_mentioned)."""
+    if value is None:
+        return -1
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, (int, float)):
+        if value < 0:
+            return -1
+        return 1 if value > 0 else 0
+    if isinstance(value, str):
+        token = value.strip().lower()
+        if token in _POSITIVE_TOKENS:
+            return 1
+        if token in _NEGATIVE_TOKENS:
+            return 0
+        if token in _UNCERTAIN_TOKENS:
+            return -1
+    return -1
 
-    Model được nạp **lười** ở lần dùng đầu tiên và giữ lại cho các lần sau, nên
-    một instance xử lý được cả nghìn report mà chỉ nạp weights một lần.
-    """
+
+class GemmaReportParser:
+    """Parse radiology report thành vector nhãn 12 chiều bằng Gemma."""
 
     def __init__(self, cfg: VlmCfg, *, device: str = "cuda") -> None:
         self.cfg = cfg
         self.device = device
+        self.tri_state = cfg.tri_state_labels
         self._model: Any = None
         self._processor: Any = None
 
@@ -103,14 +141,15 @@ class GemmaReportParser:
         self._model.eval()
 
     def build_prompt(self, report: str) -> str:
-        return _PROMPT_TEMPLATE.format(
+        template = _TRI_STATE_PROMPT_TEMPLATE if self.tri_state else _PROMPT_TEMPLATE
+        return template.format(
             n=len(LABELS),
             keys=", ".join(LABELS),
             report=(report or "")[: self.cfg.max_report_chars],
         )
 
     def parse(self, report: str) -> dict[str, int]:
-        """Trả về dict ``{nhãn: 0/1}``. Ném ngoại lệ nếu model lỗi."""
+        """Trả về dict ``{nhãn: 1/0/-1}`` (khi ``tri_state=True``) hoặc ``{0, 1}``."""
         import torch
 
         self._ensure_loaded()
@@ -124,7 +163,7 @@ class GemmaReportParser:
                 **inputs, max_new_tokens=self.cfg.max_new_tokens, do_sample=False
             )
         text = self._processor.decode(generated[0], skip_special_tokens=True)
-        return extract_json_labels(text)
+        return extract_json_labels(text, allow_uncertain=self.tri_state)
 
 
 __all__ = ["GemmaReportParser", "extract_json_labels"]

@@ -1,15 +1,4 @@
-"""Nạp cấu hình từ YAML thành :class:`~knee_mri.config.schema.Config`.
-
-Thứ tự merge (sau đè trước)::
-
-    configs/base.yaml  →  configs/env.<env>.yaml  →  overrides truyền vào
-
-Ví dụ dùng trong notebook Colab — override có tác dụng thật vì ``cfg`` được
-truyền tường minh xuống mọi hàm::
-
-    cfg = load_config("colab", overrides={"paths": {"data_root": "/content/..."}})
-    cfg.paths.ensure()
-"""
+"""Nạp cấu hình từ YAML thành :class:`~knee_mri.config.schema.Config`."""
 
 from __future__ import annotations
 
@@ -33,13 +22,8 @@ from knee_mri.config.schema import (
     VlmCfg,
 )
 
-#: Thư mục gốc của project (chứa ``configs/``, ``src/``, ``dataset/``).
 PROJECT_ROOT: Path = Path(__file__).resolve().parents[3]
-
-#: Thư mục chứa các file YAML cấu hình.
 CONFIG_DIR: Path = PROJECT_ROOT / "configs"
-
-#: Biến môi trường để ép môi trường mà không sửa code.
 ENV_VAR: str = "KNEE_MRI_ENV"
 
 
@@ -48,11 +32,7 @@ class ConfigError(RuntimeError):
 
 
 def detect_env() -> str:
-    """Đoán môi trường đang chạy.
-
-    Ưu tiên biến môi trường ``KNEE_MRI_ENV``; nếu không có thì phát hiện Colab
-    qua điểm mount Drive; mặc định là ``local``.
-    """
+    """Đoán môi trường đang chạy."""
     forced = os.environ.get(ENV_VAR)
     if forced:
         return forced
@@ -72,7 +52,6 @@ def _read_yaml(path: Path) -> dict[str, Any]:
 
 
 def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
-    """Merge đệ quy: dict lồng nhau được hợp nhất, giá trị vô hướng bị ghi đè."""
     merged = copy.deepcopy(base)
     for key, value in override.items():
         if isinstance(value, dict) and isinstance(merged.get(key), dict):
@@ -89,23 +68,20 @@ def _require(mapping: dict[str, Any], key: str, context: str) -> Any:
 
 
 def _resolve_path(raw: str | Path) -> Path:
-    """Đường dẫn tương đối được hiểu là tương đối với gốc project."""
     path = Path(raw).expanduser()
     return path if path.is_absolute() else (PROJECT_ROOT / path).resolve()
 
 
-#: Giá trị hợp lệ của các khóa dạng lựa chọn.
 POOLING_MODES: tuple[str, ...] = ("cls", "mean")
 CLS_LOSSES: tuple[str, ...] = ("bce", "asl")
 DEPTH_MODES: tuple[str, ...] = ("preserve", "interpolate")
-BACKBONES: tuple[str, ...] = ("vit3d", "backbone_25d")
+BACKBONES: tuple[str, ...] = ("vit3d", "backbone_25d", "dual_stream")
 STUDY_POOLINGS: tuple[str, ...] = ("mean", "attention_mil")
 SELECT_METRICS: tuple[str, ...] = ("val_gold_auc", "val_weak_auc")
 GUIDANCE_BACKENDS: tuple[str, ...] = ("text_encoder", "gemma")
 
 
 def _choice(value: Any, allowed: tuple[str, ...], key: str) -> str:
-    """Kiểm tra khóa dạng lựa chọn, lỗi to thay vì lặng lẽ rơi về mặc định."""
     text = str(value).lower()
     if text not in allowed:
         raise ConfigError(f"{key}={value!r} không hợp lệ. Hợp lệ: {', '.join(allowed)}")
@@ -113,7 +89,6 @@ def _choice(value: Any, allowed: tuple[str, ...], key: str) -> str:
 
 
 def _non_negative_int(value: Any, key: str) -> int:
-    """Số nguyên >= 0; lỗi to khi âm hoặc không phải số."""
     number = int(value)
     if number < 0:
         raise ConfigError(f"{key}={value!r} phải >= 0")
@@ -169,12 +144,24 @@ def _build_model(raw: dict[str, Any]) -> ModelCfg:
             raw.get("study_pooling", "attention_mil"), STUDY_POOLINGS, "model.study_pooling"
         ),
         early_metadata=bool(raw.get("early_metadata", True)),
+        slice_seq_layers=_non_negative_int(
+            raw.get("slice_seq_layers", 1), "model.slice_seq_layers"
+        ),
+        lora_rank=_non_negative_int(raw.get("lora_rank", 8), "model.lora_rank"),
+        lora_alpha=float(raw.get("lora_alpha", 16.0)),
+        lora_last_blocks=_non_negative_int(
+            raw.get("lora_last_blocks", 4), "model.lora_last_blocks"
+        ),
+        dino_fallback_vit3d=bool(raw.get("dino_fallback_vit3d", False)),
     )
 
 
 def _build_train(raw: dict[str, Any]) -> TrainCfg:
     loss_raw = raw.get("loss", {})
     asl_raw = raw.get("asl", {})
+    uncertain_weight = float(raw.get("uncertain_weight", 0.0))
+    if not 0.0 <= uncertain_weight <= 1.0:
+        raise ConfigError(f"train.uncertain_weight={uncertain_weight} phải nằm trong [0, 1].")
     return TrainCfg(
         batch_size=int(_require(raw, "batch_size", "train")),
         epochs=int(_require(raw, "epochs", "train")),
@@ -203,6 +190,7 @@ def _build_train(raw: dict[str, Any]) -> TrainCfg:
         select_metric=_choice(
             raw.get("select_metric", "val_gold_auc"), SELECT_METRICS, "train.select_metric"
         ),
+        uncertain_weight=uncertain_weight,
     )
 
 
@@ -220,6 +208,7 @@ def _build_vlm(raw: dict[str, Any]) -> VlmCfg:
             "vlm.guidance_backend",
         ),
         text_encoder_id=str(raw.get("text_encoder_id", "BAAI/bge-m3")),
+        tri_state_labels=bool(raw.get("tri_state_labels", True)),
     )
 
 
@@ -242,16 +231,7 @@ def load_config(
     overrides: dict[str, Any] | None = None,
     config_dir: Path | None = None,
 ) -> Config:
-    """Nạp và hợp nhất cấu hình.
-
-    Args:
-        env: Tên môi trường (``local`` / ``colab`` / ``test``). ``None`` = tự phát hiện.
-        overrides: Dict lồng nhau ghi đè lên YAML, áp dụng sau cùng.
-        config_dir: Thư mục chứa YAML, mặc định là ``<project>/configs``.
-
-    Raises:
-        ConfigError: khi thiếu file hoặc thiếu khóa bắt buộc.
-    """
+    """Nạp và hợp nhất cấu hình."""
     env = env or detect_env()
     directory = config_dir or CONFIG_DIR
 
@@ -279,13 +259,7 @@ def load_config(
 
 
 def parse_overrides(items: list[str] | None) -> dict[str, Any]:
-    """Chuyển các chuỗi ``a.b.c=value`` trên CLI thành dict lồng nhau.
-
-    Giá trị được parse bằng YAML nên ``42``/``true``/``[1,2]`` ra đúng kiểu.
-
-    >>> parse_overrides(["train.epochs=5", "data.max_slices=16"])
-    {'train': {'epochs': 5}, 'data': {'max_slices': 16}}
-    """
+    """Chuyển các chuỗi ``a.b.c=value`` trên CLI thành dict lồng nhau."""
     result: dict[str, Any] = {}
     for item in items or []:
         if "=" not in item:
