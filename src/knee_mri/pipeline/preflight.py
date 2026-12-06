@@ -1,8 +1,8 @@
 """Kiểm tra môi trường trước khi chạy pipeline nặng.
 
 Mỗi lỗi ở đây đều rẻ để phát hiện lúc đầu nhưng đắt nếu để lộ ra sau hàng giờ
-GPU: token HF chưa được cấp quyền model gated, ``guidance_dim`` lệch với VLM thật,
-thiếu GPU, hết dung lượng Drive, thiếu weights 3DINO.
+GPU: token HF chưa được cấp quyền model gated, ``guidance_dim`` lệch với encoder
+thật, thiếu GPU, hết dung lượng Drive, thiếu weights 3DINO.
 """
 
 from __future__ import annotations
@@ -65,18 +65,26 @@ def check_hf_access(model_ids: Iterable[str], token: str | None) -> list[str]:
     return problems
 
 
+def _guidance_model_id(cfg: Config) -> str:
+    """Model ID dùng cho nhánh guidance theo ``vlm.guidance_backend``."""
+    return (
+        cfg.vlm.text_encoder_id if cfg.vlm.guidance_backend == "text_encoder" else cfg.vlm.model_id
+    )
+
+
 def check_guidance_dim(cfg: Config, token: str | None) -> tuple[list[str], int | None]:
-    """So ``model.guidance_dim`` với ``hidden_size`` thật của VLM (chỉ tải config)."""
+    """So ``model.guidance_dim`` với ``hidden_size`` thật của guidance encoder."""
     from transformers import AutoConfig
 
+    model_id = _guidance_model_id(cfg)
     try:
-        vlm_config = AutoConfig.from_pretrained(cfg.vlm.model_id, token=token)
+        model_config = AutoConfig.from_pretrained(model_id, token=token)
     except Exception as exc:  # noqa: BLE001
-        return [f"Không đọc được config VLM {cfg.vlm.model_id}: {exc}"], None
-    hidden = int(getattr(vlm_config, "text_config", vlm_config).hidden_size)
+        return [f"Không đọc được config guidance {model_id}: {exc}"], None
+    hidden = int(getattr(model_config, "text_config", model_config).hidden_size)
     if hidden != cfg.model.guidance_dim:
         return [
-            f"guidance_dim lệch: cấu hình {cfg.model.guidance_dim}, VLM thật {hidden}. "
+            f"guidance_dim lệch: cấu hình {cfg.model.guidance_dim}, {model_id} thật {hidden}. "
             f"Ghi đè model.guidance_dim={hidden}."
         ], hidden
     return [], hidden
@@ -91,11 +99,7 @@ def run_preflight(
     require_cuda: bool = True,
     check_hf: bool = True,
 ) -> PreflightReport:
-    """Chạy toàn bộ kiểm tra và gom mọi vấn đề vào một báo cáo.
-
-    Args:
-        check_hf: Tắt để bỏ qua các kiểm tra cần mạng (test, môi trường offline).
-    """
+    """Chạy toàn bộ kiểm tra và gom mọi vấn đề vào một báo cáo."""
     import torch
 
     cfg.paths.ensure()
@@ -107,22 +111,25 @@ def run_preflight(
             props = torch.cuda.get_device_properties(0)
             info["gpu"] = f"{props.name}, {props.total_memory / 1e9:.0f} GB"
             if props.total_memory < MIN_GPU_GB * 1e9:
-                problems.append(f"GPU < {MIN_GPU_GB:.0f}GB: Gemma-3-12b + SAM-huge có thể OOM.")
+                problems.append(f"GPU < {MIN_GPU_GB:.0f}GB: Gemma-3-12b / pipeline lớn có thể OOM.")
         else:
             problems.append("Không có GPU — cần runtime GPU (A100).")
 
     if check_hf:
-        problems += check_hf_access((cfg.vlm.model_id, cfg.sam.model_id), hf_token)
+        hf_models: list[str] = [_guidance_model_id(cfg)]
+        if cfg.data.use_masks:
+            hf_models.append(cfg.sam.model_id)
+        problems += check_hf_access(hf_models, hf_token)
         dim_problems, hidden = check_guidance_dim(cfg, hf_token)
         problems += dim_problems
-        info["vlm_hidden_size"] = hidden
+        info["guidance_hidden_size"] = hidden
 
     if not cfg.dino.weights_path(cfg.paths.artifacts_root).is_file():
         problems.append(f"Thiếu weights 3DINO: {cfg.dino.weights_path(cfg.paths.artifacts_root)}")
     if not cfg.paths.dino_code_dir.is_dir():
         problems.append(f"Thiếu repo 3DINO: {cfg.paths.dino_code_dir}")
 
-    mask_gb = estimate_mask_gb(cfg, catalog, study_uids)
+    mask_gb = estimate_mask_gb(cfg, catalog, study_uids) if cfg.data.use_masks else 0.0
     free_gb = shutil.disk_usage(cfg.paths.artifacts_root).free / 1e9
     needed_gb = mask_gb * DISK_MARGIN + DISK_FIXED_GB
     info.update(mask_gb=mask_gb, free_gb=free_gb, needed_gb=needed_gb)
