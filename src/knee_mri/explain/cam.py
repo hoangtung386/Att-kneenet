@@ -1,13 +1,4 @@
-"""Class Activation Mapping cho student ViT-3D bằng attention rollout.
-
-Attention rollout (Abnar & Zuidema, 2020) nhân dồn ma trận attention qua các
-tầng, có tính đến residual connection, để lần ngược xem token CLS thực sự lấy
-thông tin từ những patch nào. Ưu điểm so với Grad-CAM: không cần backward pass.
-
-Chỉ hoạt động được nhờ :class:`~knee_mri.models.student.blocks.AttentionBlock`
-thực sự trả về trọng số attention — bản cũ dựa vào forward hook nên danh sách
-luôn rỗng và toàn bộ tính năng này là code chết (lỗi P0-3).
-"""
+"""Class Activation Mapping cho student ViT-3D bằng attention rollout."""
 
 from __future__ import annotations
 
@@ -26,18 +17,19 @@ class NoAttentionError(RuntimeError):
     """Không có ma trận attention nào — quên truyền ``return_attn=True``."""
 
 
-def attention_rollout(attentions: Sequence[Tensor], *, keep_cls: bool = False) -> Tensor:
-    """Nhân dồn attention qua các tầng để ra bản đồ quan trọng của CLS.
+def attention_rollout(
+    attentions: Sequence[Tensor],
+    *,
+    pooling: str = "cls",
+    keep_cls: bool = False,
+    skip_prefix_tokens: int = 1,
+) -> Tensor:
+    """Nhân dồn attention qua các tầng để ra bản đồ quan trọng theo patch.
 
-    Args:
-        attentions: Danh sách tensor ``(B, heads, N, N)``, theo thứ tự tầng.
-        keep_cls: Giữ lại cột của chính token CLS trong kết quả.
-
-    Returns:
-        Tensor ``(B, N-1)`` — mức quan trọng của từng patch, đã chuẩn hóa tổng 1.
-
-    Raises:
-        NoAttentionError: khi danh sách rỗng.
+    * ``pooling="cls"``: lấy dòng của token CLS (``rollout[:, 0, skip_prefix_tokens:]``).
+    * ``pooling="mean"``: lấy trung bình cột attention của các patch
+      (``rollout[:, skip_prefix_tokens:, skip_prefix_tokens:].mean(dim=1)``),
+      khớp với student dùng mean-pooling (sửa lỗi B3).
     """
     if not attentions:
         raise NoAttentionError("Danh sách attention rỗng. Hãy gọi student với return_attn=True.")
@@ -49,13 +41,18 @@ def attention_rollout(attentions: Sequence[Tensor], *, keep_cls: bool = False) -
 
     for attention in attentions:
         averaged = attention.mean(dim=1)  # trung bình các head -> (B, N, N)
-        # Cộng identity để mô hình hóa residual connection, rồi tái chuẩn hóa.
         augmented = averaged + identity
         augmented = augmented / augmented.sum(dim=-1, keepdim=True)
         rollout = augmented @ rollout
 
-    cls_attention = rollout[:, 0] if keep_cls else rollout[:, 0, 1:]
-    return cls_attention / cls_attention.sum(dim=-1, keepdim=True).clamp(min=1e-8)
+    if pooling == "mean":
+        patch_attention = rollout[:, skip_prefix_tokens:, skip_prefix_tokens:].mean(dim=1)
+    elif keep_cls:
+        patch_attention = rollout[:, 0]
+    else:
+        patch_attention = rollout[:, 0, skip_prefix_tokens:]
+
+    return patch_attention / patch_attention.sum(dim=-1, keepdim=True).clamp(min=1e-8)
 
 
 def attention_to_volume(
@@ -63,16 +60,7 @@ def attention_to_volume(
     grid: tuple[int, int, int],
     volume_shape: tuple[int, int, int],
 ) -> np.ndarray:
-    """Trải bản đồ theo patch trở lại độ phân giải voxel.
-
-    Args:
-        patch_attention: Tensor ``(N,)`` hoặc ``(B, N)`` với ``N = prod(grid)``.
-        grid: Số patch theo từng chiều ``(nd, nh, nw)``.
-        volume_shape: Kích thước volume đích ``(D, H, W)``.
-
-    Returns:
-        Mảng float32 ``(D, H, W)``, đã chuẩn hóa về ``[0, 1]``.
-    """
+    """Trải bản đồ theo patch trở lại độ phân giải voxel."""
     attention = patch_attention.detach().float()
     if attention.ndim == 2:
         attention = attention[0]

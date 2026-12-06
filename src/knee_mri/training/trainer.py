@@ -1,17 +1,4 @@
-"""Vòng huấn luyện student bằng text-guided knowledge distillation.
-
-Student (ViT-3D, **chỉ ảnh**) học tối đa ba mục tiêu, mỗi mục có trọng số
-riêng trong ``train.loss`` (trọng số 0 nghĩa là tắt):
-
-1. Phân loại 12 nhãn yếu (BCE mặc định, hoặc Asymmetric Loss).
-2. Bắt chước đặc trưng ảnh của 3DINO-ViT (KD).
-3. Căn chỉnh với guidance text của VLM qua InfoNCE, với memory bank cung cấp
-   thêm mẫu âm (``train.memory_bank_size``). Mặc định tắt.
-
-Những gì bản cũ thiếu và nay đã có: mixed precision, gradient clipping, LR
-scheduler có warmup, vòng validation đo AUC trên 58 study nhãn gold, theo dõi
-checkpoint tốt nhất, và ``num_workers`` lấy từ cấu hình (lỗi P1-4, P1-5, P1-7, P1-8).
-"""
+"""Vòng huấn luyện student bằng text-guided knowledge distillation."""
 
 from __future__ import annotations
 
@@ -29,8 +16,13 @@ from torch.utils.data import DataLoader
 from knee_mri.config.schema import Config
 from knee_mri.data.collate import KneeBatch, collate_studies, pool_per_study
 from knee_mri.data.dataset import KneeDataset
-from knee_mri.models.heads import ClassifierHead, ContrastiveProjector, KDProjector
-from knee_mri.models.student import ViT3DStudent
+from knee_mri.models.heads import (
+    ClassifierModule,
+    ContrastiveProjector,
+    KDProjector,
+    build_classifier,
+)
+from knee_mri.models.student import StudentModel, build_student
 from knee_mri.training.checkpoint import (
     BEST_NAME,
     LAST_NAME,
@@ -54,6 +46,8 @@ _AMP_DTYPES: dict[str, torch.dtype] = {
     "bfloat16": torch.bfloat16,
     "float16": torch.float16,
 }
+
+_NO_DECAY_KEYWORDS: tuple[str, ...] = ("cls_token", "pos_embed", "depth_pos", "meta_pos")
 
 
 @dataclass
@@ -84,11 +78,11 @@ class EpochStats:
 class TrainingBundle:
     """Toàn bộ module có tham số học được của một lần huấn luyện."""
 
-    student: ViT3DStudent
+    student: StudentModel
     image_projector: KDProjector
     image_contrast: ContrastiveProjector
     text_contrast: ContrastiveProjector
-    classifier: ClassifierHead
+    classifier: ClassifierModule
 
     def as_dict(self) -> dict[str, nn.Module]:
         return {
@@ -118,34 +112,29 @@ class TrainingBundle:
 
 
 def build_bundle(cfg: Config) -> TrainingBundle:
-    """Khởi tạo mọi module học được từ cấu hình.
-
-    Số chiều guidance lấy thẳng từ cấu hình. Bản cũ lấy nó bằng cách gọi
-    ``next(iter(loader))`` — tiêu tốn nguyên một batch (đọc DICOM, dựng volume)
-    chỉ để đọc một con số (lỗi P1-4).
-    """
+    """Khởi tạo mọi module học được từ cấu hình."""
     return TrainingBundle(
-        student=ViT3DStudent(cfg),
+        student=build_student(cfg),
         image_projector=KDProjector(cfg.model.student_dim, cfg.model.teacher_dim),
         image_contrast=ContrastiveProjector(cfg.model.student_dim, cfg.model.contrast_dim),
         text_contrast=ContrastiveProjector(cfg.model.guidance_dim, cfg.model.contrast_dim),
-        classifier=ClassifierHead(cfg),
+        classifier=build_classifier(cfg),
     )
 
 
 def build_optimizer(bundle: TrainingBundle, cfg: Config) -> torch.optim.AdamW:
-    """AdamW với weight decay **không** áp lên bias và tham số chuẩn hóa.
-
-    Áp decay lên bias/LayerNorm là sai về mặt lý thuyết (chúng không phải trọng
-    số kết nối) và thực nghiệm cho thấy làm chậm hội tụ của ViT.
-    """
+    """AdamW với weight decay **không** áp lên bias, LayerNorm và positional/CLS embeddings."""
     decay: list[nn.Parameter] = []
     no_decay: list[nn.Parameter] = []
     for module in bundle.as_dict().values():
         for name, parameter in module.named_parameters():
             if not parameter.requires_grad:
                 continue
-            if parameter.ndim <= 1 or name.endswith(".bias") or "cls_token" in name:
+            if (
+                parameter.ndim <= 1
+                or name.endswith(".bias")
+                or any(key in name for key in _NO_DECAY_KEYWORDS)
+            ):
                 no_decay.append(parameter)
             else:
                 decay.append(parameter)
@@ -161,11 +150,7 @@ def build_optimizer(bundle: TrainingBundle, cfg: Config) -> torch.optim.AdamW:
 def build_scheduler(
     optimizer: torch.optim.Optimizer, cfg: Config, *, steps_per_epoch: int
 ) -> torch.optim.lr_scheduler.LambdaLR:
-    """Warmup tuyến tính rồi cosine decay.
-
-    Warmup rất quan trọng với ViT: những bước đầu tiên có gradient lớn và nhiễu,
-    lao thẳng vào learning rate đầy đủ thường làm hỏng attention ngay từ đầu.
-    """
+    """Warmup tuyến tính rồi cosine decay."""
     total_steps = max(1, steps_per_epoch * cfg.train.epochs)
     warmup_steps = max(1, int(total_steps * cfg.train.warmup_ratio))
 
@@ -179,7 +164,7 @@ def build_scheduler(
 
 
 def make_loader(dataset: KneeDataset, cfg: Config, *, shuffle: bool) -> DataLoader:
-    """DataLoader dùng ``num_workers`` từ cấu hình (bản cũ hardcode 0 — lỗi P1-5)."""
+    """DataLoader dùng ``num_workers`` từ cấu hình."""
     workers = cfg.train.num_workers
     return DataLoader(
         dataset,
@@ -227,11 +212,7 @@ def compute_losses(
     device: str,
     bank: GuidanceBank | None = None,
 ) -> tuple[Tensor, dict[str, float]]:
-    """Tính tổng loss và các thành phần cho một batch.
-
-    Nếu có ``bank``, InfoNCE dùng thêm guidance của các study trước làm mẫu âm,
-    rồi bank được cập nhật bằng batch hiện tại (sau khi tính loss).
-    """
+    """Tính tổng loss và các thành phần cho một batch."""
     volumes = batch["volumes"].to(device, non_blocking=True)
     teacher_feats = batch["teacher_feats"].to(device, non_blocking=True)
     guidance = batch["guidance"].to(device, non_blocking=True)
@@ -239,7 +220,7 @@ def compute_losses(
     weak_labels = batch["weak_labels"].to(device, non_blocking=True)
     counts = batch["counts"]
 
-    features, _ = bundle.student(volumes)
+    features, _ = bundle.student(volumes, metadata)
 
     loss_kd = kd_cosine_loss(bundle.image_projector(features), teacher_feats)
 
@@ -261,8 +242,7 @@ def compute_losses(
     if bank is not None:
         bank.push(guidance, batch["study_uids"])
 
-    logits = bundle.classifier(features, metadata)
-    study_logits = pool_per_study(logits, counts)
+    study_logits = bundle.classifier(features, metadata, counts)
     loss_cls = classification_loss(study_logits, weak_labels, cfg)
 
     weights = cfg.train.loss
@@ -280,11 +260,7 @@ def compute_losses(
 def evaluate(
     bundle: TrainingBundle, loader: DataLoader, cfg: Config, device: str
 ) -> AucReport | None:
-    """Đo AUC macro trên tập validation, chỉ dùng study có nhãn gold.
-
-    Trả về ``None`` nếu không có study nào có nhãn gold — khi đó không có gì để
-    đo và ta nói rõ điều đó thay vì báo một con số vô nghĩa.
-    """
+    """Đo AUC macro trên tập validation, chỉ dùng study có nhãn gold."""
     bundle.eval()
     scores: list[np.ndarray] = []
     truths: list[np.ndarray] = []
@@ -296,13 +272,41 @@ def evaluate(
         volumes = batch["volumes"].to(device, non_blocking=True)
         metadata = batch["metadata"].to(device, non_blocking=True)
         with _autocast(cfg, device):
-            features, _ = bundle.student(volumes)
-            logits = bundle.classifier(features, metadata)
-        probabilities = torch.sigmoid(pool_per_study(logits.float(), batch["counts"]))
+            features, _ = bundle.student(volumes, metadata)
+            study_logits = bundle.classifier(features, metadata, batch["counts"])
+        probabilities = torch.sigmoid(study_logits.float())
 
         mask = batch["gold_mask"]
         scores.append(probabilities[mask].cpu().numpy())
         truths.append(gold[mask].cpu().numpy())
+
+    if not scores:
+        return None
+    return macro_auc(np.concatenate(truths), np.concatenate(scores))
+
+
+@torch.no_grad()
+def evaluate_weak(
+    bundle: TrainingBundle, loader: DataLoader, cfg: Config, device: str
+) -> AucReport | None:
+    """Đo AUC macro trên nhãn yếu của các study không-gold trong tập validation."""
+    bundle.eval()
+    scores: list[np.ndarray] = []
+    truths: list[np.ndarray] = []
+
+    for batch in loader:
+        non_gold = ~batch["gold_mask"]
+        if not bool(non_gold.any()):
+            continue
+        volumes = batch["volumes"].to(device, non_blocking=True)
+        metadata = batch["metadata"].to(device, non_blocking=True)
+        with _autocast(cfg, device):
+            features, _ = bundle.student(volumes, metadata)
+            study_logits = bundle.classifier(features, metadata, batch["counts"])
+        probabilities = torch.sigmoid(study_logits.float())
+
+        scores.append(probabilities[non_gold].cpu().numpy())
+        truths.append(batch["weak_labels"][non_gold].cpu().numpy())
 
     if not scores:
         return None
@@ -317,6 +321,21 @@ class TrainResult:
     best_metric: float
     best_checkpoint: Path
     history: list[dict[str, float]] = field(default_factory=list)
+
+
+def _select_validation_score(
+    cfg: Config,
+    gold_report: AucReport | None,
+    weak_report: AucReport | None,
+) -> float | None:
+    """Chọn điểm AUC dùng để lưu checkpoint theo ``cfg.train.select_metric``."""
+    if cfg.train.select_metric == "val_weak_auc":
+        if weak_report is not None and not math.isnan(weak_report.macro):
+            return weak_report.macro
+        return gold_report.macro if gold_report is not None else None
+    if gold_report is not None and not math.isnan(gold_report.macro):
+        return gold_report.macro
+    return weak_report.macro if weak_report is not None else None
 
 
 def train(
@@ -398,14 +417,21 @@ def train(
         logger.info("epoch %d xong sau %.1fs | %s", epoch, elapsed, stats.format())
 
         if val_loader is not None:
-            report = evaluate(bundle, val_loader, cfg, device)
-            if report is None:
-                logger.warning("Tập validation không có study nào có nhãn gold — bỏ qua đo AUC.")
+            gold_report = evaluate(bundle, val_loader, cfg, device)
+            weak_report = evaluate_weak(bundle, val_loader, cfg, device)
+            if gold_report is not None:
+                record["val_macro_auc"] = gold_report.macro
+                record["val_gold_auc"] = gold_report.macro
+                logger.info("Validation (gold):\n%s", format_auc_report(gold_report))
+            if weak_report is not None:
+                record["val_weak_auc"] = weak_report.macro
+                logger.info("Validation (weak): macro AUC = %.4f", weak_report.macro)
+            if gold_report is None and weak_report is None:
+                logger.warning("Tập validation không có study nào đo được AUC.")
             else:
-                record["val_macro_auc"] = report.macro
-                logger.info("Validation:\n%s", format_auc_report(report))
-                if report.macro > best_metric:
-                    best_metric = report.macro
+                selected = _select_validation_score(cfg, gold_report, weak_report)
+                if selected is not None and not math.isnan(selected) and selected > best_metric:
+                    best_metric = selected
                     save_checkpoint(
                         CheckpointState(
                             epoch=epoch + 1,
@@ -416,7 +442,11 @@ def train(
                         ),
                         best_path,
                     )
-                    logger.info("→ checkpoint tốt nhất mới: macro AUC = %.4f", best_metric)
+                    logger.info(
+                        "→ checkpoint tốt nhất mới (%s = %.4f)",
+                        cfg.train.select_metric,
+                        best_metric,
+                    )
 
         history.append(record)
         save_checkpoint(
@@ -431,7 +461,6 @@ def train(
         )
 
     if not best_path.is_file():
-        # Không có validation: lấy checkpoint cuối làm "tốt nhất" để bước sau dùng được.
         save_checkpoint(
             CheckpointState(
                 epoch=cfg.train.epochs, best_metric=best_metric, modules=bundle.as_dict()
@@ -452,6 +481,7 @@ __all__ = [
     "build_optimizer",
     "build_scheduler",
     "evaluate",
+    "evaluate_weak",
     "make_loader",
     "train",
 ]

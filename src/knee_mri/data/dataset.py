@@ -1,16 +1,4 @@
-"""Torch ``Dataset`` cho huấn luyện — **chỉ đọc dữ liệu đã precompute**.
-
-Nguyên tắc bất di bất dịch: ``__getitem__`` không được đọc CSV, không được nạp
-model, không được gọi mạng. Bản cũ vi phạm cả ba (đọc lại hai file CSV lớn cho
-mỗi sample và khởi tạo một VLM cho mỗi sample — lỗi P1-1, P1-2, P1-3).
-
-Mọi thứ nặng đã được tính sẵn thành file trong ``artifacts/``:
-
-* ``masks/<study>/<series>.npy``        — mask ROI từ SAM
-* ``teacher_feats/<study>/<series>.npy`` — đặc trưng 3DINO-ViT
-* ``guidance/<study>.npy``               — vector guidance từ VLM
-* ``weak_labels/<study>.json``           — nhãn yếu từ report
-"""
+"""Torch ``Dataset`` cho huấn luyện — **chỉ đọc dữ liệu đã precompute**."""
 
 from __future__ import annotations
 
@@ -50,18 +38,7 @@ class StudySample(TypedDict):
 
 
 class KneeDataset(Dataset[StudySample]):
-    """Trả về một study mỗi lần lấy mẫu, gồm nhiều series của study đó.
-
-    Args:
-        study_uids: Danh sách study thuộc tập này (train hoặc val).
-        catalog: Catalog đã nạp sẵn — Dataset không tự đọc CSV.
-        cfg: Cấu hình đầy đủ.
-        use_dummy_teacher: Sinh đặc trưng teacher ngẫu nhiên thay vì đọc file.
-            Chỉ dùng cho smoke test khi chưa chạy precompute.
-        use_dummy_guidance: Tương tự cho guidance.
-        augment: Áp augmentation ngẫu nhiên lên volume. Chỉ bật cho tập train.
-        augment_cfg: Cường độ augmentation; ``None`` dùng mặc định.
-    """
+    """Trả về một study mỗi lần lấy mẫu, gồm nhiều series của study đó."""
 
     def __init__(
         self,
@@ -139,8 +116,6 @@ class KneeDataset(Dataset[StudySample]):
         else:
             volume = build_volume(series_dir, self.cfg.data, mask=mask)
         if self.augment:
-            # RNG mới mỗi lần gọi: mỗi worker DataLoader tự có nguồn ngẫu nhiên
-            # riêng thay vì sao chép cùng một chuỗi số.
             volume = augment_volume(volume, np.random.default_rng(), self.augment_cfg)
         return volume
 
@@ -155,7 +130,11 @@ class KneeDataset(Dataset[StudySample]):
             series_dir = self.cfg.paths.series_dir(study_uid, series.series_uid)
             if series_dir is None:
                 continue
-            mask = load_mask(study_uid, series.series_uid, self.cfg.paths.masks)
+            mask = (
+                load_mask(study_uid, series.series_uid, self.cfg.paths.masks)
+                if self.cfg.data.use_masks
+                else None
+            )
             try:
                 volume = self._volume(study_uid, series.series_uid, series_dir, mask)
             except (EmptySeriesError, ValueError) as exc:
@@ -166,8 +145,6 @@ class KneeDataset(Dataset[StudySample]):
             metadata.append(make_metadata_vector(series))
 
         if not volumes:
-            # Study không đọc được series nào: trả mẫu rỗng đúng shape để batch
-            # vẫn ghép được, thay vì làm hỏng cả epoch.
             logger.warning("Study %s không có series đọc được, dùng volume rỗng.", study_uid[:16])
             volumes = [empty_volume(self.cfg.data)]
             teacher_feats = [np.zeros(self.cfg.model.teacher_dim, dtype=np.float32)]
@@ -202,15 +179,7 @@ def describe_cache(cfg: Config, study_uids: Sequence[str]) -> dict[str, Any]:
 
 
 def missing_cache(cfg: Config, study_uids: Sequence[str]) -> dict[str, int]:
-    """Số study còn **thiếu** từng loại cache bắt buộc (teacher, guidance, weak label).
-
-    Dataset thay phần thiếu bằng vector 0 mà không báo lỗi, nên huấn luyện trên
-    cache chưa đầy đủ sẽ cho kết quả sai một cách im lặng. Mask không nằm trong
-    danh sách vì thiếu mask chỉ làm mất bước cắt ROI, không làm hỏng dữ liệu.
-
-    Returns:
-        Dict chỉ chứa các loại còn thiếu; rỗng nghĩa là cache đã đầy đủ.
-    """
+    """Số study còn **thiếu** từng loại cache bắt buộc (teacher, guidance, weak label)."""
     cache = describe_cache(cfg, study_uids)
     total = cache["studies"]
     gaps = {key: total - cache[key] for key in ("teacher_feats", "guidance", "weak_labels")}

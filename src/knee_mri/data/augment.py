@@ -68,7 +68,8 @@ def augment_volume(
     result = result * np.float32(scale) + np.float32(offset)
 
     if cfg.noise_std > 0:
-        result = result + rng.normal(0.0, cfg.noise_std, size=result.shape).astype(np.float32)
+        noise = np.asarray(rng.normal(0.0, cfg.noise_std, size=result.shape), dtype=np.float32)
+        result = result + noise
 
     return np.clip(result, _LOW, _HIGH).astype(np.float32)
 

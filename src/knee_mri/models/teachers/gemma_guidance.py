@@ -1,18 +1,4 @@
-"""Teacher text: VLM đọc report (và tùy chọn ảnh) sinh vector guidance ``G``.
-
-``G`` mã hóa tri thức lâm sàng nằm trong report. Mặc định chỉ đưa **report** cho
-VLM (``vlm.guidance_use_images: false``): khi kèm 4 ảnh, ~1000 token ảnh chiếm
-phần lớn chuỗi được mean-pool và pha loãng phần report — thứ duy nhất khác nhau
-giữa các study.
-
-Student chỉ nhìn ảnh nhưng được huấn luyện để căn chỉnh với ``G``, nên lúc
-inference — khi không còn report — tri thức đó đã được "hấp thụ" vào trọng số của student.
-
-Sửa lỗi P2-5 của bản cũ: các lát cắt được quy đổi qua
-:func:`~knee_mri.data.normalize.to_unit_range` trước khi cast uint8. Bản cũ làm
-``(volume * 255).astype(np.uint8)`` trên dữ liệu nằm trong ``[-1, 1]``, khiến mọi
-voxel âm bị *wrap-around* thành số lớn — ảnh gửi cho VLM là nhiễu thuần túy.
-"""
+"""Teacher text: VLM đọc report (và tùy chọn ảnh) sinh vector guidance ``G``."""
 
 from __future__ import annotations
 
@@ -87,18 +73,14 @@ class GemmaGuidanceEncoder:
             for plane in slices
         ]
 
-    def encode(self, volume: np.ndarray, report: str) -> np.ndarray:
-        """Sinh vector guidance ``(guidance_dim,)`` cho một study.
-
-        Raises:
-            ValueError: khi số chiều thật khác ``model.guidance_dim`` trong cấu
-                hình. Thà lỗi to ở bước precompute còn hơn để lẫn file ``.npy``
-                lệch chiều rồi vỡ giữa chừng lúc huấn luyện (lỗi P2-7).
-        """
+    def encode(self, volume: np.ndarray | None, report: str) -> np.ndarray:
+        """Sinh vector guidance ``(guidance_dim,)`` cho một study."""
         import torch
 
         self._ensure_loaded()
-        images = self._to_pil_images(volume) if self.use_images else []
+        if self.use_images and volume is None:
+            raise ValueError("guidance_use_images=True nhưng không truyền volume.")
+        images = self._to_pil_images(volume) if (self.use_images and volume is not None) else []
         content: list[dict[str, str]] = [{"type": "image"} for _ in images]
         prompt_text = _GUIDANCE_PROMPT if images else _TEXT_ONLY_PROMPT
         content.append(

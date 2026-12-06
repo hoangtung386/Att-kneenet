@@ -134,6 +134,8 @@ class DataCfg:
     prefer_plane: str
     prefer_fluid: int
     prefer_fatsupp: int
+    use_masks: bool = False
+    depth_mode: str = "preserve"
 
     @property
     def target_shape(self) -> tuple[int, int, int]:
@@ -148,7 +150,7 @@ class DataCfg:
 
 @dataclass(frozen=True, slots=True)
 class ModelCfg:
-    """Kích thước các thành phần model."""
+    """Kích thước và lựa chọn kiến trúc các thành phần model."""
 
     patch_size: tuple[int, int, int]
     student_dim: int
@@ -162,6 +164,11 @@ class ModelCfg:
     metadata_dim: int
     use_metadata: bool
     pooling: str
+    backbone: str = "backbone_25d"
+    timm_name: str = "convnext_small.fb_in22k"
+    pretrained: bool = True
+    study_pooling: str = "attention_mil"
+    early_metadata: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,6 +190,8 @@ class TrainCfg:
     """Tham số vòng huấn luyện.
 
     ``cls_loss`` chọn hàm loss phân loại: ``"bce"`` hoặc ``"asl"``.
+    ``select_metric`` chọn tiêu chí lưu checkpoint tốt nhất: ``"val_gold_auc"``
+    hoặc ``"val_weak_auc"``.
     """
 
     batch_size: int
@@ -199,11 +208,12 @@ class TrainCfg:
     temp: float
     asl: AslCfg
     memory_bank_size: int
+    select_metric: str = "val_gold_auc"
 
 
 @dataclass(frozen=True, slots=True)
 class VlmCfg:
-    """Gemma multimodal — dùng cho weak label, guidance và sinh report."""
+    """Cấu hình VLM / text encoder cho weak label, guidance và sinh report."""
 
     model_id: str
     dtype: str
@@ -211,6 +221,8 @@ class VlmCfg:
     guidance_use_images: bool
     max_report_chars: int
     max_new_tokens: int
+    guidance_backend: str = "text_encoder"
+    text_encoder_id: str = "BAAI/bge-m3"
 
 
 @dataclass(frozen=True, slots=True)
@@ -228,12 +240,7 @@ class DinoCfg:
     input_size: int
 
     def weights_path(self, artifacts_root: Path) -> Path:
-        """Đường dẫn file weights, dựng từ ``weight_file`` trong cấu hình.
-
-        Trước đây đây là property cứng trên :class:`Paths` với tên file viết
-        thẳng trong code, nên ``dino.weight_file`` trong YAML bị nuốt im lặng —
-        đúng loại lỗi mà đợt refactor phải loại bỏ.
-        """
+        """Đường dẫn file weights, dựng từ ``weight_file`` trong cấu hình."""
         return artifacts_root / self.weight_file
 
 

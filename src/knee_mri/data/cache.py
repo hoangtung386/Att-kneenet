@@ -1,14 +1,4 @@
-"""Cache volume đã tiền xử lý trên đĩa.
-
-Mỗi lần lấy mẫu, ``KneeDataset`` phải đọc hàng chục file DICOM, resize và chuẩn
-hóa. Đo trên pilot: ~0.63 s/study, gần như toàn bộ là IO và resize, lặp lại y hệt
-ở mọi epoch. Volume sau ``build_volume`` chỉ phụ thuộc vào series và cấu hình dữ
-liệu nên cache được **một lần** (float16, ~2 MB mỗi series ở cấu hình mặc định).
-
-Khóa cache gồm mọi tham số làm đổi nội dung volume (shape, chế độ chuẩn hóa) và
-việc series có mask hay không. Nếu bạn *sinh lại* mask cho series đã có cache,
-hãy xóa thư mục ``artifacts/volumes`` hoặc dùng ``overwrite``.
-"""
+"""Cache volume đã tiền xử lý trên đĩa."""
 
 from __future__ import annotations
 
@@ -24,7 +14,7 @@ from knee_mri.utils.io import save_npy
 
 def cache_key(cfg: DataCfg, *, has_mask: bool) -> str:
     """Chuỗi ngắn định danh cấu hình dựng volume, dùng làm tên thư mục con."""
-    parts = (cfg.target_shape, cfg.norm_mode, has_mask)
+    parts = (cfg.target_shape, cfg.norm_mode, cfg.depth_mode, has_mask)
     digest = hashlib.sha1(repr(parts).encode("utf-8")).hexdigest()[:10]
     return f"{'x'.join(map(str, cfg.target_shape))}-{digest}"
 
@@ -45,11 +35,7 @@ def build_volume_cached(
     series_uid: str,
     mask: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Như :func:`~knee_mri.data.volume.build_volume` nhưng có cache đĩa.
-
-    Lỗi dựng volume (series rỗng, shape hỏng) được truyền nguyên vẹn lên gọi và
-    **không** được cache.
-    """
+    """Như :func:`~knee_mri.data.volume.build_volume` nhưng có cache đĩa."""
     path = cache_path(cache_root, cfg, study_uid, series_uid, has_mask=mask is not None)
     if path.is_file():
         try:

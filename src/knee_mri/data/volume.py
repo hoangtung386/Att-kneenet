@@ -3,12 +3,6 @@
 Bất biến trung tâm của toàn bộ pipeline::
 
     build_volume(...).shape == cfg.data.target_shape
-
-Bản cũ không có bất biến này: :func:`~knee_mri.utils.mask.roi_crop` trả về shape
-tùy ý theo bounding box của mask, khiến (a) ``torch.cat`` trong collate vỡ vì H/W
-lệch nhau, và (b) số patch của ViT-3D đổi theo từng batch, kéo theo việc tái tạo
-``pos_embed`` trong ``forward`` — hai lỗi P0-6 và P0-5. Cố định shape tại đây xử
-lý tận gốc cả hai.
 """
 
 from __future__ import annotations
@@ -19,11 +13,10 @@ import numpy as np
 
 from knee_mri.config.schema import DataCfg
 from knee_mri.data.dicom_io import read_series
-from knee_mri.data.normalize import normalize, resize_volume
+from knee_mri.data.normalize import normalize, resize_volume, resize_volume_preserve_depth
 from knee_mri.utils.mask import roi_crop
 
-#: Đọc dư một ít lát so với ``max_slices`` trước khi nội suy, để phép lấy mẫu
-#: dọc trục D có đủ dữ liệu nguồn thay vì chỉ nhân bản lát.
+#: Đọc dư một ít lát so với ``max_slices`` trước khi lấy mẫu/nội suy dọc trục D.
 _READ_SLICE_MULTIPLIER: int = 3
 
 
@@ -34,32 +27,15 @@ def build_volume(
     mask: np.ndarray | None = None,
     roi_margin: int = 4,
 ) -> np.ndarray:
-    """Đọc một series DICOM thành volume chuẩn hóa có shape cố định.
-
-    Trình tự — thứ tự các bước là cố ý:
-
-    1. Đọc DICOM, sắp lát theo vị trí giải phẫu.
-    2. Cắt ROI theo mask (nếu có) — làm **trước** khi resize để độ phân giải
-       hiệu dụng dồn vào vùng bệnh lý thay vì vào nền đen. Mask có thể ở độ
-       phân giải bất kỳ (xem :func:`~knee_mri.utils.mask.roi_crop`).
-    3. Resize trilinear trên float32 về ``cfg.target_shape``.
-    4. Chuẩn hóa cường độ — làm **sau** resize để thống kê percentile được tính
-       trên đúng tập voxel mà model sẽ nhìn thấy.
-
-    Args:
-        series_dir: Thư mục chứa file ``.dcm``.
-        cfg: Phần ``data`` của cấu hình.
-        mask: Mask ROI 3 chiều ở độ phân giải bất kỳ, hoặc ``None``.
-        roi_margin: Số voxel nới thêm quanh bounding box của mask.
-
-    Returns:
-        Mảng float32 có shape đúng bằng ``cfg.target_shape``.
-    """
+    """Đọc một series DICOM thành volume chuẩn hóa có shape cố định."""
     raw = read_series(series_dir, max_slices=cfg.max_slices * _READ_SLICE_MULTIPLIER)
     if mask is not None:
         raw = roi_crop(raw, mask, margin=roi_margin)
 
-    resized = resize_volume(raw, cfg.target_shape)
+    if cfg.depth_mode == "preserve":
+        resized = resize_volume_preserve_depth(raw, cfg.target_shape)
+    else:
+        resized = resize_volume(raw, cfg.target_shape)
     volume = normalize(resized, cfg.norm_mode)
 
     if volume.shape != cfg.target_shape:  # pragma: no cover - bất biến, không nên xảy ra
@@ -75,11 +51,7 @@ def empty_volume(cfg: DataCfg) -> np.ndarray:
 
 
 def middle_slices(volume: np.ndarray, count: int) -> np.ndarray:
-    """Lấy ``count`` lát cắt phân bố đều quanh giữa volume.
-
-    Dùng cho VLM: đưa vài lát đại diện thay vì cả khối, vừa đủ ngữ cảnh thị giác
-    mà không làm nổ số token.
-    """
+    """Lấy ``count`` lát cắt phân bố đều quanh giữa volume."""
     depth = volume.shape[0]
     count = max(1, min(count, depth))
     lo = depth / 2 - depth / 4

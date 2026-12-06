@@ -1,15 +1,4 @@
-"""Student ViT-3D — model **chỉ dùng ảnh**, là thứ duy nhất chạy lúc inference.
-
-Nhận volume ``(B, 1, D, H, W)``, patchify bằng convolution 3D, cho qua chồng
-:class:`~knee_mri.models.student.blocks.AttentionBlock`, xuất đặc trưng mức volume
-(token CLS hoặc trung bình patch).
-
-Điểm sửa so với bản cũ: ``pos_embed`` được cấp phát **một lần trong ``__init__``**
-với số patch suy ra từ cấu hình. Bản cũ tạo lại ``nn.Parameter`` ngay trong
-``forward`` mỗi khi kích thước đầu vào đổi (lỗi P0-5), khiến tham số mới nằm
-ngoài optimizer nên vĩnh viễn bằng 0, đồng thời làm ``state_dict`` đổi shape giữa
-các lần lưu.
-"""
+"""Student ViT-3D — model **chỉ dùng ảnh** (tùy chọn nhận sớm metadata series)."""
 
 from __future__ import annotations
 
@@ -25,13 +14,7 @@ from knee_mri.models.student.blocks import AttentionBlock, sinusoidal_position_e
 def grid_size(
     volume_shape: tuple[int, int, int], patch_size: tuple[int, int, int]
 ) -> tuple[int, int, int]:
-    """Số patch theo từng chiều khi patchify volume.
-
-    Raises:
-        ValueError: khi kích thước volume không chia hết cho patch. Chia hết là
-            bắt buộc: ``nn.Conv3d`` với ``stride == kernel`` sẽ **âm thầm bỏ**
-            phần dư ở rìa, làm lệch ánh xạ ngược từ patch về voxel khi dựng CAM.
-    """
+    """Số patch theo từng chiều khi patchify volume."""
     for axis, (extent, patch) in enumerate(zip(volume_shape, patch_size, strict=True)):
         if extent % patch != 0:
             raise ValueError(
@@ -54,6 +37,7 @@ class ViT3DStudent(nn.Module):
         self.grid = grid_size(self.volume_shape, self.patch_size)
         self.dim = cfg.model.student_dim
         self.pooling = cfg.model.pooling
+        self.early_metadata = bool(cfg.model.early_metadata and cfg.model.use_metadata)
 
         num_patches = math.prod(self.grid)
         self.num_patches = num_patches
@@ -65,6 +49,10 @@ class ViT3DStudent(nn.Module):
             stride=self.patch_size,
         )
         self.cls_token = nn.Parameter(torch.zeros(1, 1, self.dim))
+        self.meta_embed = (
+            nn.Linear(cfg.model.metadata_dim, self.dim) if self.early_metadata else None
+        )
+        self.meta_pos = nn.Parameter(torch.zeros(1, 1, self.dim)) if self.early_metadata else None
         self.pos_embed = nn.Parameter(sinusoidal_position_embedding_3d(self.grid, self.dim))
         self.dropout = nn.Dropout(cfg.model.student_dropout)
         self.blocks = nn.ModuleList(
@@ -79,7 +67,14 @@ class ViT3DStudent(nn.Module):
         self.norm = nn.LayerNorm(self.dim)
 
         nn.init.trunc_normal_(self.cls_token, std=0.02)
+        if self.meta_pos is not None:
+            nn.init.trunc_normal_(self.meta_pos, std=0.02)
         self.apply(self._init_weights)
+
+    @property
+    def num_prefix_tokens(self) -> int:
+        """Số token đầu chuỗi không phải patch (1 cho CLS, hoặc 2 nếu có early metadata)."""
+        return 2 if self.early_metadata else 1
 
     @staticmethod
     def _init_weights(module: nn.Module) -> None:
@@ -91,18 +86,14 @@ class ViT3DStudent(nn.Module):
             nn.init.ones_(module.weight)
             nn.init.zeros_(module.bias)
 
-    def forward(self, volume: Tensor, *, return_attn: bool = False) -> tuple[Tensor, list[Tensor]]:
-        """Trích đặc trưng mức volume.
-
-        Args:
-            volume: Tensor ``(B, 1, D, H, W)`` khớp ``cfg.data.target_shape``.
-            return_attn: Trả kèm attention của từng khối (cho CAM).
-
-        Returns:
-            ``(feature, attentions)`` — ``feature`` shape ``(B, dim)``, lấy từ token
-            CLS hoặc trung bình các patch tùy ``model.pooling``;
-            ``attentions`` là list rỗng khi ``return_attn=False``.
-        """
+    def forward(
+        self,
+        volume: Tensor,
+        metadata: Tensor | None = None,
+        *,
+        return_attn: bool = False,
+    ) -> tuple[Tensor, list[Tensor]]:
+        """Trích đặc trưng mức volume ``(B, dim)`` và tùy chọn attention của từng khối."""
         if volume.shape[-3:] != self.volume_shape:
             raise ValueError(
                 f"Student mong đợi volume {self.volume_shape}, "
@@ -110,9 +101,16 @@ class ViT3DStudent(nn.Module):
                 "Mọi volume phải đi qua build_volume() để đảm bảo shape cố định."
             )
 
-        tokens = self.patch_embed(volume).flatten(2).transpose(1, 2)  # (B, N, D)
-        cls = self.cls_token.expand(tokens.shape[0], -1, -1)
-        tokens = torch.cat([cls, tokens], dim=1) + self.pos_embed
+        patch_tokens = self.patch_embed(volume).flatten(2).transpose(1, 2)  # (B, N, D)
+        cls = self.cls_token.expand(patch_tokens.shape[0], -1, -1)
+        tokens = torch.cat([cls, patch_tokens], dim=1) + self.pos_embed
+
+        prefix = 1
+        if self.meta_embed is not None and self.meta_pos is not None and metadata is not None:
+            meta_token = self.meta_embed(metadata).unsqueeze(1) + self.meta_pos
+            tokens = torch.cat([tokens[:, :1], meta_token, tokens[:, 1:]], dim=1)
+            prefix = 2
+
         tokens = self.dropout(tokens)
 
         attentions: list[Tensor] = []
@@ -121,13 +119,14 @@ class ViT3DStudent(nn.Module):
             if return_attn and weights is not None:
                 attentions.append(weights)
 
-        pooled = tokens[:, 0] if self.pooling == "cls" else tokens[:, 1:].mean(dim=1)
+        pooled = tokens[:, 0] if self.pooling == "cls" else tokens[:, prefix:].mean(dim=1)
         return self.norm(pooled), attentions
 
     def extra_repr(self) -> str:
         return (
             f"volume_shape={self.volume_shape}, patch_size={self.patch_size}, "
-            f"grid={self.grid}, num_patches={self.num_patches}, dim={self.dim}"
+            f"grid={self.grid}, num_patches={self.num_patches}, dim={self.dim}, "
+            f"early_metadata={self.early_metadata}"
         )
 
 

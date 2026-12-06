@@ -1,11 +1,4 @@
-"""Sinh dự đoán cho tập test và ghi ``submission.csv``.
-
-Lúc submit chỉ có **ảnh + metadata series** — không có report, không có teacher.
-Student đã hấp thụ tri thức từ report qua KD nên tự dự đoán được.
-
-Logic này trước đây chỉ tồn tại trong một cell notebook, không import lại được
-và không test được. Nay là module có API rõ ràng, notebook chỉ gọi một dòng.
-"""
+"""Sinh dự đoán cho tập test và ghi ``submission.csv``."""
 
 from __future__ import annotations
 
@@ -23,8 +16,8 @@ from knee_mri.data.catalog import StudyCatalog
 from knee_mri.data.dicom_io import EmptySeriesError
 from knee_mri.data.series_selection import select_series
 from knee_mri.data.volume import build_volume
-from knee_mri.models.heads import ClassifierHead, make_metadata_vector
-from knee_mri.models.student import ViT3DStudent
+from knee_mri.models.heads import ClassifierModule, build_classifier, make_metadata_vector
+from knee_mri.models.student import StudentModel, build_student
 from knee_mri.training.checkpoint import BEST_NAME, load_for_inference
 from knee_mri.training.metrics import AucReport, macro_auc
 from knee_mri.utils.logging import get_logger
@@ -32,8 +25,7 @@ from knee_mri.utils.mask import load_mask
 
 logger = get_logger(__name__)
 
-#: Xác suất mặc định khi một study hoàn toàn không đọc được series nào — trùng
-#: với giá trị trung tính của ``sample_submission.csv``.
+#: Xác suất mặc định khi một study hoàn toàn không đọc được series nào.
 NEUTRAL_PROBABILITY: float = 0.5
 
 
@@ -42,8 +34,8 @@ class Predictor:
     """Chạy student + classifier trên volume để ra xác suất mức study."""
 
     cfg: Config
-    student: ViT3DStudent
-    classifier: ClassifierHead
+    student: StudentModel
+    classifier: ClassifierModule
     device: str
 
     @classmethod
@@ -57,15 +49,15 @@ class Predictor:
         """Dựng predictor từ checkpoint đã lưu."""
         device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         path = checkpoint or (cfg.paths.checkpoints / BEST_NAME)
-        student = ViT3DStudent(cfg)
-        classifier = ClassifierHead(cfg)
+        student = build_student(cfg)
+        classifier = build_classifier(cfg)
         load_for_inference(path, {"student": student, "classifier": classifier}, device=device)
         logger.info("Predictor sẵn sàng trên %s từ %s", device, path.name)
         return cls(cfg=cfg, student=student, classifier=classifier, device=device)
 
     @torch.no_grad()
     def predict_study(self, catalog: StudyCatalog, study_uid: str) -> np.ndarray:
-        """Xác suất 12 nhãn cho một study, trung bình trên các series đã chọn."""
+        """Xác suất 12 nhãn cho một study, dùng cùng hàm gộp mức study với trainer."""
         volumes: list[np.ndarray] = []
         metadata: list[list[float]] = []
 
@@ -73,7 +65,11 @@ class Predictor:
             series_dir = self.cfg.paths.series_dir(study_uid, series.series_uid)
             if series_dir is None:
                 continue
-            mask = load_mask(study_uid, series.series_uid, self.cfg.paths.masks)
+            mask = (
+                load_mask(study_uid, series.series_uid, self.cfg.paths.masks)
+                if self.cfg.data.use_masks
+                else None
+            )
             try:
                 volumes.append(build_volume(series_dir, self.cfg.data, mask=mask))
             except (EmptySeriesError, ValueError) as exc:
@@ -89,9 +85,9 @@ class Predictor:
 
         batch = torch.from_numpy(np.stack(volumes)).unsqueeze(1).to(self.device)
         meta_tensor = torch.tensor(metadata, dtype=torch.float32, device=self.device)
-        features, _ = self.student(batch)
-        logits = self.classifier(features, meta_tensor)
-        return torch.sigmoid(logits.float()).mean(dim=0).cpu().numpy().astype(np.float32)
+        features, _ = self.student(batch, meta_tensor)
+        study_logits = self.classifier(features, meta_tensor, [len(volumes)])[0]
+        return torch.sigmoid(study_logits.float()).cpu().numpy().astype(np.float32)
 
     def predict_many(
         self, catalog: StudyCatalog, study_uids: Sequence[str], *, log_every: int = 25
@@ -124,15 +120,7 @@ def evaluate_gold(
     *,
     log_every: int = 25,
 ) -> GoldEvaluation | None:
-    """Đo AUC macro bằng đường inference thật (chỉ ảnh + metadata).
-
-    Args:
-        study_uids: Các study cần đo; study không có nhãn gold bị bỏ qua. ``None``
-            = toàn bộ study gold của catalog.
-
-    Returns:
-        :class:`GoldEvaluation`, hoặc ``None`` nếu không có study gold nào.
-    """
+    """Đo AUC macro bằng đường inference thật (chỉ ảnh + metadata)."""
     candidates = catalog.studies_with_gold() if study_uids is None else study_uids
     uids, truth_rows = catalog.gold_matrix(candidates)
     if not uids:
@@ -159,11 +147,7 @@ def predict_submission(
     device: str | None = None,
     limit: int | None = None,
 ) -> Path:
-    """Chạy toàn bộ tập test và ghi ``submission.csv``.
-
-    Returns:
-        Đường dẫn file submission đã ghi.
-    """
+    """Chạy toàn bộ tập test và ghi ``submission.csv``."""
     catalog = StudyCatalog.from_csv(cfg.paths.test_csv, cfg.paths.test_series_csv)
     study_uids = catalog.studies()
     if limit is not None:

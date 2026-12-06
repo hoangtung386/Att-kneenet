@@ -97,6 +97,11 @@ def _resolve_path(raw: str | Path) -> Path:
 #: Giá trị hợp lệ của các khóa dạng lựa chọn.
 POOLING_MODES: tuple[str, ...] = ("cls", "mean")
 CLS_LOSSES: tuple[str, ...] = ("bce", "asl")
+DEPTH_MODES: tuple[str, ...] = ("preserve", "interpolate")
+BACKBONES: tuple[str, ...] = ("vit3d", "backbone_25d")
+STUDY_POOLINGS: tuple[str, ...] = ("mean", "attention_mil")
+SELECT_METRICS: tuple[str, ...] = ("val_gold_auc", "val_weak_auc")
+GUIDANCE_BACKENDS: tuple[str, ...] = ("text_encoder", "gemma")
 
 
 def _choice(value: Any, allowed: tuple[str, ...], key: str) -> str:
@@ -134,6 +139,8 @@ def _build_data(raw: dict[str, Any]) -> DataCfg:
         prefer_plane=str(raw.get("prefer_plane", "Sagittal")),
         prefer_fluid=int(raw.get("prefer_fluid", 1)),
         prefer_fatsupp=int(raw.get("prefer_fatsupp", 1)),
+        use_masks=bool(raw.get("use_masks", False)),
+        depth_mode=_choice(raw.get("depth_mode", "preserve"), DEPTH_MODES, "data.depth_mode"),
     )
 
 
@@ -155,6 +162,13 @@ def _build_model(raw: dict[str, Any]) -> ModelCfg:
         metadata_dim=int(raw.get("metadata_dim", 5)),
         use_metadata=bool(raw.get("use_metadata", True)),
         pooling=_choice(raw.get("pooling", "mean"), POOLING_MODES, "model.pooling"),
+        backbone=_choice(raw.get("backbone", "backbone_25d"), BACKBONES, "model.backbone"),
+        timm_name=str(raw.get("timm_name", "convnext_small.fb_in22k")),
+        pretrained=bool(raw.get("pretrained", True)),
+        study_pooling=_choice(
+            raw.get("study_pooling", "attention_mil"), STUDY_POOLINGS, "model.study_pooling"
+        ),
+        early_metadata=bool(raw.get("early_metadata", True)),
     )
 
 
@@ -186,6 +200,9 @@ def _build_train(raw: dict[str, Any]) -> TrainCfg:
         memory_bank_size=_non_negative_int(
             raw.get("memory_bank_size", 2048), "train.memory_bank_size"
         ),
+        select_metric=_choice(
+            raw.get("select_metric", "val_gold_auc"), SELECT_METRICS, "train.select_metric"
+        ),
     )
 
 
@@ -197,6 +214,12 @@ def _build_vlm(raw: dict[str, Any]) -> VlmCfg:
         guidance_use_images=bool(raw.get("guidance_use_images", False)),
         max_report_chars=int(raw.get("max_report_chars", 4000)),
         max_new_tokens=int(raw.get("max_new_tokens", 256)),
+        guidance_backend=_choice(
+            raw.get("guidance_backend", "text_encoder"),
+            GUIDANCE_BACKENDS,
+            "vlm.guidance_backend",
+        ),
+        text_encoder_id=str(raw.get("text_encoder_id", "BAAI/bge-m3")),
     )
 
 
@@ -277,8 +300,15 @@ def parse_overrides(items: list[str] | None) -> dict[str, Any]:
 
 
 __all__ = [
+    "BACKBONES",
+    "CLS_LOSSES",
     "CONFIG_DIR",
+    "DEPTH_MODES",
+    "GUIDANCE_BACKENDS",
+    "POOLING_MODES",
     "PROJECT_ROOT",
+    "SELECT_METRICS",
+    "STUDY_POOLINGS",
     "ConfigError",
     "detect_env",
     "load_config",

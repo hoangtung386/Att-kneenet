@@ -1,8 +1,4 @@
-"""Bước S3: sinh CAM, đối chiếu với mask ROI và viết báo cáo.
-
-Đây là bước kiểm chứng chất lượng: nếu vùng student chú ý trùng với ROI giải
-phẫu, ta có bằng chứng model học đặc trưng thật thay vì bám vào artifact.
-"""
+"""Bước S3: sinh CAM, đối chiếu với mask ROI và viết báo cáo."""
 
 from __future__ import annotations
 
@@ -24,6 +20,7 @@ from knee_mri.explain.overlay import OverlapReport, cam_mask_overlap
 from knee_mri.inference.predictor import Predictor
 from knee_mri.models.heads import make_metadata_vector
 from knee_mri.models.report_generator import GemmaReportGenerator, rule_based_report
+from knee_mri.models.student import ViT3DStudent
 from knee_mri.utils.logging import get_logger
 from knee_mri.utils.mask import load_mask, roi_crop
 
@@ -60,14 +57,7 @@ def compute_cam(
     catalog: StudyCatalog,
     study_uid: str,
 ) -> CamResult | None:
-    """Dự đoán và dựng CAM cho series đại diện của một study.
-
-    Dùng chung cho :func:`explain_studies` và notebook trực quan hóa, để hai nơi
-    không thể lệch nhau về cách chọn series, áp mask, hay so CAM với ROI.
-
-    Returns:
-        :class:`CamResult`, hoặc ``None`` nếu study không có series đọc được.
-    """
+    """Dự đoán và dựng CAM cho series đại diện của một study."""
     series = representative_series(catalog, study_uid, cfg.data)
     if series is None:
         return None
@@ -75,7 +65,7 @@ def compute_cam(
     if series_dir is None:
         return None
 
-    mask = load_mask(study_uid, series.series_uid, cfg.paths.masks)
+    mask = load_mask(study_uid, series.series_uid, cfg.paths.masks) if cfg.data.use_masks else None
     try:
         volume = build_volume(series_dir, cfg.data, mask=mask)
     except (EmptySeriesError, ValueError) as exc:
@@ -86,19 +76,25 @@ def compute_cam(
     tensor = torch.from_numpy(volume)[None, None].to(device)
     metadata = torch.tensor([make_metadata_vector(series)], dtype=torch.float32, device=device)
 
-    features, attentions = predictor.student(tensor, return_attn=True)
-    logits = predictor.classifier(features, metadata)
+    features, attentions = predictor.student(tensor, metadata, return_attn=True)
+    logits = predictor.classifier(features, metadata, [1])
     probabilities = torch.sigmoid(logits.float())[0].cpu().numpy()
 
     if not attentions:  # pragma: no cover - chỉ xảy ra nếu student bị sửa sai
         logger.error("Student không trả về attention — không dựng được CAM.")
         return None
 
-    cam = attention_to_volume(
-        attention_rollout(attentions), predictor.student.grid, cfg.data.target_shape
-    )
-    # Student nhìn volume đã cắt ROI rồi resize, nên mask phải đi qua đúng hai
-    # bước đó thì mới cùng hệ tọa độ với CAM.
+    if isinstance(predictor.student, ViT3DStudent):
+        patch_attention = attention_rollout(
+            attentions,
+            pooling=cfg.model.pooling,
+            skip_prefix_tokens=predictor.student.num_prefix_tokens,
+        )
+        cam = attention_to_volume(patch_attention, predictor.student.grid, cfg.data.target_shape)
+    else:
+        # Backbone25DStudent trả trọng số theo lát (B, D) -> trải về volume (D, H, W)
+        cam = attention_to_volume(attentions[0], predictor.student.grid, cfg.data.target_shape)
+
     overlap: OverlapReport | None = None
     if mask is not None:
         cropped_mask = roi_crop(mask.astype(np.float32), mask)
