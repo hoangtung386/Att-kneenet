@@ -136,9 +136,10 @@ class GemmaReportParser:
             self.cfg.model_id,
             torch_dtype=getattr(torch, self.cfg.dtype),
             device_map="auto",
-            attn_implementation="eager",
+            attn_implementation="sdpa",
         )
         self._model.eval()
+        self._processor.tokenizer.padding_side = "left"  # cần cho generate theo batch
 
     def build_prompt(self, report: str) -> str:
         template = _TRI_STATE_PROMPT_TEMPLATE if self.tri_state else _PROMPT_TEMPLATE
@@ -164,6 +165,30 @@ class GemmaReportParser:
             )
         text = self._processor.decode(generated[0], skip_special_tokens=True)
         return extract_json_labels(text, allow_uncertain=self.tri_state)
+
+    def parse_batch(self, reports: Sequence[str]) -> list[dict[str, int]]:
+        """Parse **nhiều report một lượt generate** (left-padding) — dùng được VRAM lớn."""
+        import torch
+
+        self._ensure_loaded()
+        prompts = []
+        for report in reports:
+            messages = [
+                {"role": "user", "content": [{"type": "text", "text": self.build_prompt(report)}]}
+            ]
+            prompts.append(
+                self._processor.apply_chat_template(messages, add_generation_prompt=True)
+            )
+        inputs = self._processor(text=prompts, return_tensors="pt", padding=True).to(
+            self._model.device
+        )
+        with torch.no_grad():
+            generated = self._model.generate(
+                **inputs, max_new_tokens=self.cfg.max_new_tokens, do_sample=False
+            )
+        new_tokens = generated[:, inputs["input_ids"].shape[1] :]
+        texts = self._processor.batch_decode(new_tokens, skip_special_tokens=True)
+        return [extract_json_labels(text, allow_uncertain=self.tri_state) for text in texts]
 
 
 __all__ = ["GemmaReportParser", "extract_json_labels"]

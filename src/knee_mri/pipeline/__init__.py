@@ -20,7 +20,11 @@ from knee_mri.pipeline.explain_step import (
     compute_cam,
     explain_studies,
 )
-from knee_mri.pipeline.features import precompute_guidance, precompute_teacher_features
+from knee_mri.pipeline.features import (
+    precompute_guidance,
+    precompute_teacher_features,
+    warm_volume_cache,
+)
 from knee_mri.pipeline.masks import generate_masks
 from knee_mri.pipeline.preflight import PreflightReport, estimate_mask_gb, run_preflight
 from knee_mri.pipeline.runner import StageTimer, estimate_full_run
@@ -40,4 +44,5 @@ __all__ = [
     "precompute_teacher_features",
     "precompute_weak_labels",
     "run_preflight",
+    "warm_volume_cache",
 ]

@@ -35,4 +35,17 @@ def load_npy(path: Path, *, dtype: np.dtype | type | None = np.float32) -> np.nd
     return array.astype(dtype) if dtype is not None else array
 
 
-__all__ = ["load_json", "load_npy", "save_json", "save_npy"]
+def npy_last_dim(path: Path) -> int | None:
+    """Số chiều cuối của file ``.npy`` (đọc header, không nạp dữ liệu); ``None`` nếu hỏng."""
+    try:
+        return int(np.load(path, mmap_mode="r").shape[-1])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def npy_is_current(path: Path, expected_dim: int) -> bool:
+    """File tồn tại **và** đúng ``expected_dim`` chiều — cache cũ khác cấu hình trả về ``False``."""
+    return path.is_file() and npy_last_dim(path) == expected_dim
+
+
+__all__ = ["load_json", "load_npy", "npy_is_current", "npy_last_dim", "save_json", "save_npy"]

@@ -100,6 +100,7 @@ def _build_paths(raw: dict[str, Any]) -> Paths:
         data_root=_resolve_path(_require(raw, "data_root", "paths")),
         artifacts_root=_resolve_path(_require(raw, "artifacts_root", "paths")),
         dino_code_dir=_resolve_path(raw.get("dino_code_dir", "vendor/3DINO")),
+        volumes_dir=_resolve_path(raw["volumes_dir"]) if raw.get("volumes_dir") else None,
     )
 
 

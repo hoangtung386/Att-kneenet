@@ -78,6 +78,7 @@ class StageTimer:
                 logger.warning("[%s] thử lại — file đã làm xong sẽ được bỏ qua.", name)
                 continue
             self._add(name, start)
+            _free_gpu_memory()  # trả VRAM của model vừa dùng để bước sau nạp model khác
             logger.info("[%s] xong sau %.1f phút", name, self.seconds[name] / 60)
             return result
         raise AssertionError("unreachable")  # pragma: no cover

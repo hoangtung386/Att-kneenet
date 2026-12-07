@@ -22,6 +22,9 @@ class Paths:
     data_root: Path
     artifacts_root: Path
     dino_code_dir: Path
+    #: Thư mục cache volume riêng (vd. ổ SSD cục bộ ``/content`` của Colab, nhanh hơn Drive
+    #: hàng chục lần). ``None`` → ``artifacts_root/volumes``.
+    volumes_dir: Path | None = None
 
     @property
     def train_csv(self) -> Path:
@@ -41,7 +44,7 @@ class Paths:
 
     @property
     def volumes(self) -> Path:
-        return self.artifacts_root / "volumes"
+        return self.volumes_dir if self.volumes_dir is not None else self.artifacts_root / "volumes"
 
     @property
     def masks(self) -> Path:

@@ -11,6 +11,7 @@ mại và **không được sửa** code trong ``vendor/3DINO``. Ở đây ta ch
 from __future__ import annotations
 
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -116,6 +117,27 @@ class Dino3DTeacher:
         if feature.ndim > 2:  # một số biến thể trả về token, lấy trung bình
             feature = feature.mean(dim=tuple(range(1, feature.ndim - 1)))
         return feature[0].float().cpu().numpy().astype(np.float32)
+
+    @torch.no_grad()
+    def extract_batch(self, volumes: Sequence[np.ndarray]) -> np.ndarray:
+        """Trích đặc trưng cho **nhiều volume một lần** → ``(N, teacher_dim)``.
+
+        Resize và chuẩn hóa percentile chạy ngay trên GPU, rồi cả batch đi qua ViT-L
+        trong một lượt forward — tận dụng VRAM thay vì chạy từng volume một.
+        """
+        self._ensure_loaded()
+        tensors = []
+        for volume in volumes:
+            tensor = torch.from_numpy(np.ascontiguousarray(volume, dtype=np.float32))
+            tensor = tensor[None, None].to(self.device, non_blocking=True)
+            tensor = F.interpolate(
+                tensor, size=(self.input_size,) * 3, mode="trilinear", align_corners=False
+            )
+            tensors.append(self.normalize_to_pm1(tensor))
+        feature = self._model(torch.cat(tensors, dim=0))
+        if feature.ndim > 2:
+            feature = feature.mean(dim=tuple(range(1, feature.ndim - 1)))
+        return feature.float().cpu().numpy().astype(np.float32)
 
 
 __all__ = ["Dino3DTeacher", "DinoUnavailableError"]

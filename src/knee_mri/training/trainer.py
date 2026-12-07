@@ -174,8 +174,79 @@ def make_loader(dataset: KneeDataset, cfg: Config, *, shuffle: bool) -> DataLoad
         collate_fn=collate_studies,
         pin_memory=torch.cuda.is_available(),
         persistent_workers=workers > 0,
+        prefetch_factor=2 if workers > 0 else None,
         drop_last=False,
     )
+
+
+def enable_fast_cuda() -> None:
+    """Bật TF32 (A100) và cudnn autotune — nhanh hơn rõ rệt, sai số không đáng kể."""
+    if torch.cuda.is_available():
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.backends.cudnn.benchmark = True
+
+
+def find_max_batch_size(
+    cfg: Config,
+    dataset: KneeDataset,
+    *,
+    device: str = "cuda",
+    candidates: tuple[int, ...] = (96, 64, 48, 32, 24, 16, 12, 8, 4),
+    vram_fraction: float = 0.85,
+    min_steps_per_epoch: int = 4,
+) -> int:
+    """Tìm ``batch_size`` lớn nhất vẫn vừa VRAM, bằng cách chạy thử forward+backward.
+
+    Thử với batch **xấu nhất** (các study nhiều series nhất) nên batch thật không thể
+    vượt ngưỡng. Candidate lớn hơn ``len(dataset) // min_steps_per_epoch`` bị bỏ để mỗi
+    epoch vẫn còn đủ số bước cập nhật.
+    """
+    if not device.startswith("cuda") or not torch.cuda.is_available():
+        return cfg.train.batch_size
+    enable_fast_cuda()
+
+    from knee_mri.data.series_selection import select_series
+
+    usable = [c for c in candidates if c <= max(4, len(dataset) // min_steps_per_epoch)] or [
+        min(candidates)
+    ]
+    order = sorted(
+        range(len(dataset)),
+        key=lambda i: -len(select_series(dataset.catalog, dataset.study_uids[i], cfg.data)),
+    )
+    samples = [dataset[i] for i in order[: max(usable)]]
+    budget = vram_fraction * torch.cuda.get_device_properties(device).total_memory
+
+    bundle = build_bundle(cfg).to(device)
+    bundle.train()
+    chosen = min(usable)
+    try:
+        for size in sorted(usable, reverse=True):
+            batch = collate_studies(samples[:size])
+            torch.cuda.empty_cache()
+            torch.cuda.reset_peak_memory_stats(device)
+            try:
+                with _autocast(cfg, device):
+                    loss, _ = compute_losses(bundle, batch, cfg, device, None)
+                loss.backward()
+            except torch.cuda.OutOfMemoryError:
+                logger.info("batch_size=%d: hết VRAM, thử nhỏ hơn.", size)
+                continue
+            finally:
+                for parameter in bundle.parameters():
+                    parameter.grad = None
+            peak = torch.cuda.max_memory_allocated(device)
+            logger.info("batch_size=%d: đỉnh VRAM %.1f GB", size, peak / 2**30)
+            if peak <= budget:
+                chosen = size
+                break
+    finally:
+        del bundle
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats(device)
+    logger.info("→ chọn batch_size=%d", chosen)
+    return chosen
 
 
 def _autocast(cfg: Config, device: str):
@@ -350,8 +421,19 @@ def train(
     """Huấn luyện student. Trả về :class:`TrainResult` với checkpoint tốt nhất."""
     device = device or ("cuda" if torch.cuda.is_available() else "cpu")
     cfg.paths.ensure()
+    enable_fast_cuda()
 
     bundle = build_bundle(cfg).to(device)
+    if device.startswith("cuda"):
+        off_gpu = [
+            n for n, m in bundle.as_dict().items() if next(m.parameters()).device.type != "cuda"
+        ]
+        assert not off_gpu, f"Module chưa nằm trên GPU: {off_gpu}"
+        logger.info(
+            "Toàn bộ %d module (%.1fM tham số) đã nằm trên GPU.",
+            len(bundle.as_dict()),
+            sum(p.numel() for p in bundle.parameters()) / 1e6,
+        )
     train_loader = make_loader(train_dataset, cfg, shuffle=True)
     bank = _make_bank(cfg, device)
     val_loader = make_loader(val_dataset, cfg, shuffle=False) if val_dataset else None
@@ -365,13 +447,26 @@ def train(
     last_path = cfg.paths.checkpoints / LAST_NAME
     best_path = cfg.paths.checkpoints / BEST_NAME
     if resume and last_path.is_file():
-        start_epoch, best_metric = load_checkpoint(
-            last_path,
-            bundle.as_dict(),
-            optimizer=optimizer,
-            scheduler=scheduler,
-            map_location=device,
-        )
+        try:
+            start_epoch, best_metric = load_checkpoint(
+                last_path,
+                bundle.as_dict(),
+                optimizer=optimizer,
+                scheduler=scheduler,
+                map_location=device,
+            )
+        except (RuntimeError, ValueError) as exc:
+            # Checkpoint của lần chạy khác kiến trúc (vd. đổi backbone) — không thể nối tiếp.
+            logger.warning(
+                "Bỏ qua checkpoint %s vì không khớp kiến trúc hiện tại (%s). "
+                "Huấn luyện lại từ đầu; xóa thư mục checkpoints để hết cảnh báo này.",
+                last_path,
+                str(exc).splitlines()[0],
+            )
+            bundle = build_bundle(cfg).to(device)
+            optimizer = build_optimizer(bundle, cfg)
+            scheduler = build_scheduler(optimizer, cfg, steps_per_epoch=max(1, len(train_loader)))
+            start_epoch, best_metric = 0, float("-inf")
 
     logger.info(
         "Bắt đầu huấn luyện trên %s | %d study train, %d study val | %d epoch",
@@ -481,8 +576,10 @@ __all__ = [
     "build_bundle",
     "build_optimizer",
     "build_scheduler",
+    "enable_fast_cuda",
     "evaluate",
     "evaluate_weak",
+    "find_max_batch_size",
     "make_loader",
     "train",
 ]
