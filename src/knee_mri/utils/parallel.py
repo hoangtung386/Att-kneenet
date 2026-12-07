@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from typing import TypeVar
 
 T = TypeVar("T")
@@ -48,6 +48,42 @@ def prefetch_map(
                 future.cancel()
 
 
+def unordered_map(
+    fn: Callable[[T], R],
+    items: Iterable[T],
+    *,
+    workers: int,
+    ahead: int | None = None,
+) -> Iterator[R]:
+    """Như :func:`prefetch_map` nhưng trả kết quả **theo thứ tự hoàn thành**.
+
+    Dùng khi thứ tự không quan trọng (dựng cache). Một lần đọc Drive bị kẹt chỉ chiếm
+    đúng một luồng, thay vì chặn cả hàng đợi như bản giữ thứ tự (head-of-line blocking).
+    """
+    if workers <= 1:
+        for item in items:
+            yield fn(item)
+        return
+
+    limit = ahead if ahead is not None else workers * 4
+    pending: set[Future[R]] = set()
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        try:
+            for item in items:
+                pending.add(pool.submit(fn, item))
+                while len(pending) >= limit:
+                    done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        yield future.result()
+            while pending:
+                done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                for future in done:
+                    yield future.result()
+        finally:
+            for future in pending:
+                future.cancel()
+
+
 def chunked(items: Sequence[T], size: int) -> Iterator[Sequence[T]]:
     """Cắt ``items`` thành các đoạn liên tiếp dài tối đa ``size``."""
     size = max(1, size)
@@ -55,4 +91,4 @@ def chunked(items: Sequence[T], size: int) -> Iterator[Sequence[T]]:
         yield items[start : start + size]
 
 
-__all__ = ["chunked", "prefetch_map"]
+__all__ = ["chunked", "prefetch_map", "unordered_map"]

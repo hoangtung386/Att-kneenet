@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -17,7 +18,7 @@ from knee_mri.models.teachers import Dino3DTeacher, build_guidance_encoder
 from knee_mri.utils.io import npy_is_current, save_npy
 from knee_mri.utils.logging import get_logger
 from knee_mri.utils.mask import load_mask
-from knee_mri.utils.parallel import chunked, prefetch_map
+from knee_mri.utils.parallel import chunked, prefetch_map, unordered_map
 
 logger = get_logger(__name__)
 
@@ -147,10 +148,16 @@ def warm_volume_cache(
         return True
 
     written = 0
-    for index, ok in enumerate(prefetch_map(build, jobs, workers=workers)):
+    started = time.perf_counter()
+    for index, ok in enumerate(unordered_map(build, jobs, workers=workers), start=1):
         written += int(ok)
-        if index % 200 == 0:
-            logger.info("Cache volume: %d/%d series", index + 1, len(jobs))
+        if index % 200 == 0 or index == len(jobs):
+            logger.info(
+                "Cache volume: %d/%d series (%.0f series/phút)",
+                index,
+                len(jobs),
+                index / max((time.perf_counter() - started) / 60, 1e-9),
+            )
     logger.info("Cache volume hoàn tất: %d series mới tại %s", written, cfg.paths.volumes)
     return written
 
